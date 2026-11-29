@@ -36,6 +36,11 @@ struct FormattedSource {
 constexpr FormattedSource ResolveFormattedSource(const BufferFormatInfo& info, uint32_t selector) {
 	if (selector == 0u) return {};
 	if (selector == 1u) return {FormattedSourceKind::One, 0};
+	// Destination selectors 2 and 3 are reserved on RDNA; hardware leaves their result
+	// undefined. Reads observed in GTA VI (a compute shader's formatted buffer) select
+	// them, so emulate the undefined result as zero instead of aborting the emulator.
+	// Only an empty format (no decodeable channels) is a genuine failure.
+	if (selector == 2u || selector == 3u) return {};
 	if (selector < 4u || selector > 7u || info.component_count == 0u) {
 		return {FormattedSourceKind::Invalid, 0};
 	}

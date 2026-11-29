@@ -122,6 +122,9 @@ struct EmitterState {
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
+	// Formatted stores through a runtime-decoded descriptor share one per-module function
+	// that encodes and writes a whole format element at a runtime base address.
+	uint32_t                                         indirect_store_format_function = 0;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh8_result_type       = 0;
 	uint32_t                                         bvh8_intersect_function = 0;
@@ -526,6 +529,7 @@ void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
+void DefineIndirectBufferStores(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);
 uint32_t BvhNode(EmitterState& state, uint32_t address);

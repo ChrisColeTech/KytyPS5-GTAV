@@ -256,4 +256,81 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);
 }
 
+// Mirrors the register-derived part of ResolveRenderColorTarget: attachment presence, host
+// format, sample count and export mapping. It resolves no image and fails nothing, so the
+// enqueue-time prefetch can build a draw's pipeline key without the executing draw's cache.
+uint32_t SynthesizeColorTargets(const GraphicContext& graphics, const HW::Context& hw,
+                                uint32_t mrt_mask, RenderColorInfo* colors) {
+	uint32_t count = 0;
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if ((mrt_mask & (1u << slot)) == 0) {
+			continue;
+		}
+		const auto& rt   = hw.GetRenderTarget(slot);
+		const auto  mask = render_target_mask_slot(hw.GetRenderTargetMask(), slot);
+		if (rt.base.addr == 0 || mask == 0) {
+			continue;
+		}
+		const auto samples = render_sample_count(rt.attrib.num_fragments);
+		const bool approximate_eqaa = rt.attrib.num_samples == 2 && rt.attrib.num_fragments == 1;
+		if (samples == 0 ||
+		    (rt.attrib.num_samples != rt.attrib.num_fragments && !approximate_eqaa) ||
+		    rt.attrib3.dimension > 2u) {
+			continue;
+		}
+		const auto levels = rt.attrib2.num_mip_levels + 1u;
+		const bool volume = rt.attrib3.dimension == 2u;
+		if ((rt.attrib3.dimension == 0u && rt.attrib2.height != 0) ||
+		    (!volume && rt.attrib3.depth != 0) ||
+		    (rt.attrib3.dimension == 0u && samples != 1) || (volume && samples != 1)) {
+			continue;
+		}
+		const bool tile       = rt.attrib3.tile_mode != Prospero::TileMode::kLinear;
+		const bool depth_tile = rt.attrib3.tile_mode == Prospero::TileMode::kDepth;
+		if (samples > 1 && (!tile || levels != 1)) {
+			continue;
+		}
+		if (rt.view.current_mip_level >= levels) {
+			continue;
+		}
+		auto target_format = RenderTargetFormatInfo {};
+		try {
+			target_format = TextureGetRenderTargetFormat(graphics, rt.info.format,
+			                                             rt.info.channel_type, rt.info.channel_order);
+		} catch (const std::exception&) {
+			continue;
+		}
+		if (target_format.format == vk::Format::eUndefined ||
+		    target_format.bytes_per_element == 0) {
+			continue;
+		}
+		const auto last_layer = volume
+		                            ? std::min(rt.view.last_array_slice_index,
+		                                       std::max((rt.attrib3.depth + 1u) >>
+		                                                    rt.view.current_mip_level,
+		                                                1u) -
+		                                           1u)
+		                            : rt.view.last_array_slice_index;
+		if (rt.view.base_array_slice_index > last_layer) {
+			continue;
+		}
+		const auto view = ResolveTargetViewInfo(rt.view.base_array_slice_index, last_layer);
+		if (depth_tile && (rt.attrib3.dimension == 0u || volume || view.base_layer != 0 ||
+		                   view.image_layers != 1)) {
+			continue;
+		}
+		auto& color               = colors[count++];
+		color                     = {};
+		color.target_slot         = slot;
+		color.image_id            = ImageId {0};
+		color.desc.info.pixel_format = target_format.format;
+		color.desc.info.guest_format = target_format.guest_format;
+		color.desc.info.samples      = samples;
+		color.desc.view_info.format  = target_format.format;
+		color.desc.view_info.aspect  = vk::ImageAspectFlagBits::eColor;
+		color.export_mapping         = target_format.export_mapping;
+	}
+	return count;
+}
+
 } // namespace Libs::Graphics

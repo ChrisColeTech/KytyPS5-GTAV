@@ -1541,6 +1541,13 @@ static int64_t KYTY_SYSV_ABI MeasureAmmCommandSizeMapWithGpuMaskId(uint64_t, uin
 	return AMM_MAP_RECORD_SIZE;
 }
 
+static int64_t KYTY_SYSV_ABI MeasureAmmCommandSizeAllocatePaForPrt(uint64_t, uint64_t, int32_t,
+                                                                   int32_t) {
+	PRINT_NAME();
+
+	return AMM_MAP_RECORD_SIZE;
+}
+
 static int64_t KYTY_SYSV_ABI MeasureAmmCommandSizeMapDirect(uint64_t, uint64_t, uint64_t, int32_t,
                                                             int32_t) {
 	PRINT_NAME();
@@ -2459,6 +2466,7 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("kOfZlhbVAkc", Ampr::AmmCommandBufferMapDirectWithGpuMaskId);
 	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
 	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
+	LIB_FUNC("2yYv9QWB3hU", Ampr::MeasureAmmCommandSizeAllocatePaForPrt);
 	LIB_FUNC("0Xo9g4goDXU", Ampr::AmmCommandBufferRemapIntoPrt);
 	LIB_FUNC("3A2X6OCHtnA", Ampr::AmmCommandBufferUnmapToPrt);
 	LIB_FUNC("M-VFI2DJWQA", Ampr::AmmCommandBufferUnmap);

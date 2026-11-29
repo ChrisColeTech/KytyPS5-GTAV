@@ -13,6 +13,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -162,6 +165,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		site.address = address;
 	}
 	const auto query_reads = reads.size();
+	[[maybe_unused]] uint32_t diag_kind  = 0; // 1=read fail, 2=duplicate-site mismatch, 3=code differs
+	[[maybe_unused]] uint32_t diag_index = 0;
+	[[maybe_unused]] uint64_t diag_addr  = 0;
 	if (source.linked) {
 		auto& linked = *source.linked;
 		bool unchanged = true;
@@ -174,12 +180,18 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				const auto& observed = linked.functions[previous - preceding.begin()];
 				if (std::ranges::equal(expected, std::span(linked.code).subspan(observed.offset, observed.size))) continue;
 				unchanged = false;
+				diag_kind = 2;
+				diag_index = static_cast<uint32_t>(i);
+				diag_addr = source.calls[i].address;
 				break;
 			}
 			linked.observed_function.resize(function.size);
-			if (!read_code(source.calls[i].address, linked.observed_function) ||
-			    !std::ranges::equal(expected, linked.observed_function)) {
+			const bool read_ok = read_code(source.calls[i].address, linked.observed_function);
+			if (!read_ok || !std::ranges::equal(expected, linked.observed_function)) {
 				unchanged = false;
+				diag_kind  = read_ok ? 3u : 1u;
+				diag_index = static_cast<uint32_t>(i);
+				diag_addr  = source.calls[i].address;
 				break;
 			}
 		}
@@ -263,6 +275,22 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 
 	source.linked = std::move(linked);
 	++source.revision;
+	static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
+	if (progkey_stats) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+			std::fprintf(stderr,
+			             "shader call source recompile: calls=%zu reason=%s index=%u address=0x%llx "
+			             "functions=%zu\n",
+			             source.calls.size(),
+			             diag_kind == 1u ? "read-fail"
+			             : diag_kind == 2u ? "duplicate-site-code-differs"
+			             : diag_kind == 3u ? "leaf-code-differs"
+			                               : "none",
+			             diag_index, static_cast<unsigned long long>(diag_addr),
+			             source.linked->functions.size());
+		}
+	}
 	return source.linked->decoded;
 }
 

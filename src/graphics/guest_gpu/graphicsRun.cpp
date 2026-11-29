@@ -6,11 +6,13 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/gpuWorkTrace.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -23,7 +25,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -31,15 +35,436 @@
 #include <thread>
 #include <vector>
 
+// runtimeLinker.cpp: the crash-path guest-sync snapshot, without terminating; printed
+// by the stall watchdog below (KYTY_STALL_TOPOLOGY) so a loading stall names the
+// event flag or condvar the guest waits and the sync edge that went silent.
+namespace Loader {
+void KytyDumpGuestSyncDiagnostics();
+} // namespace Loader
+
 namespace Libs::Graphics {
+
+// Presentation diagnostics, gated by KYTY_FLIP_TRACE (see videoOut.cpp): log
+// PM4 ring suspensions and GPU-thread queue state so a stalled
+// loading-to-gameplay transition can be traced to the guest memory condition
+// the ring waits on.
+static bool Pm4SuspendTraceEnabled() {
+	static const bool enabled = std::getenv("KYTY_FLIP_TRACE") != nullptr;
+	return enabled;
+}
+
+// Stall-topology diagnostics gate: no per-event traces, only the watchdog stall
+// dumps below carry the suspension points and the label releases the queued
+// submissions carry (see StallTopologyString).
+static bool StallTopologyEnabled() {
+	static const bool enabled = std::getenv("KYTY_STALL_TOPOLOGY") != nullptr;
+	return enabled;
+}
+
+// The periodic pick-loop heartbeat is opt-in (KYTY_STALL_HEARTBEAT): the two-second queue-lock and
+// string build perturbs the loading-to-gameplay race enough to hide the deep transition stall, so
+// KYTY_STALL_TOPOLOGY alone keeps only the enqueue hash and the stall-time topology dump.
+static bool StallHeartbeatEnabled() {
+	static const bool enabled =
+	    StallTopologyEnabled() && std::getenv("KYTY_STALL_HEARTBEAT") != nullptr;
+	return enabled;
+}
+
+// Stall watchdog gate: runs WITHOUT the per-event FLIPT logs (which write
+// synchronously to a slow log and perturb GPU-thread timing).
+static bool GpuWatchdogEnabled() {
+	static const bool enabled =
+	    std::getenv("KYTY_GPU_WATCHDOG") != nullptr || Pm4SuspendTraceEnabled() ||
+	    StallTopologyEnabled();
+	return enabled;
+}
+
+// Speculative compile prefetch gate. It is part of the shared path but opt-in so a default
+// clean run keeps its previous workload: KYTY_PREFETCH=1 enables it for any title, and the
+// GTA VI deep path (which already runs the async module compiler) enables it implicitly.
+// KYTY_PREFETCH=0 forces it off for A/B runs.
+static bool PrefetchEnabled() {
+	static const bool enabled = [] {
+		if (const auto* value = std::getenv("KYTY_PREFETCH"); value != nullptr) {
+			return std::strcmp(value, "0") != 0;
+		}
+		return std::getenv("KYTY_ASYNC_MODULE") != nullptr;
+	}();
+	return enabled;
+}
+
+// How far ahead speculation may run: copies of queued submission spans and the number of
+// commands scanned between picks. Bounded so a burst cannot grow guest memory use or starve
+// the ring's own work.
+static constexpr uint64_t PrefetchSpanLimitDw  = 4u * 1024u * 1024u;
+static constexpr uint64_t PrefetchBacklogLimitDw = 64u * 1024u * 1024u;
+static constexpr int      PrefetchSweepsPerPick  = 8;
+
+// Iteration counter of the GPU thread, watched by the stall watchdog below.
+static std::atomic<uint64_t> g_gpu_thread_iterations {0};
+
+// Completed submissions, commands and suspend points, watched by the same watchdog:
+// a ring that only requeues while a posted pipeline job hangs shows iterations moving
+// but no progress, so the watchdog dumps all threads (the compiler thread included).
+static std::atomic<uint64_t> g_gpu_progress {0};
+
+// Completed PM4 command submissions only: flip preparations and one-shot commands keep
+// moving during a stalled ring, so the watchdog's progress branch watches this instead.
+static std::atomic<uint64_t> g_pm4_completions {0};
+
+#ifdef _WIN32
+#include <tlhelp32.h>
+// Diagnostics: the basename of the module containing an address, if any.
+static bool DumpModuleName(uint64_t address) {
+	HMODULE module = nullptr;
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+	                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                        reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(address)),
+	                        &module) == FALSE ||
+	    module == nullptr) {
+		return false;
+	}
+	wchar_t path[MAX_PATH] {};
+	GetModuleFileNameW(module, path, MAX_PATH);
+	const std::wstring_view view {path};
+	const auto slash = view.find_last_of(L"\\/");
+	std::printf("%ls+0x%llx",
+	            slash == std::wstring_view::npos ? path : view.data() + slash + 1,
+	            static_cast<unsigned long long>(
+	                address - reinterpret_cast<uint64_t>(static_cast<void*>(module))));
+	return true;
+}
+
+// Dumps the suspended GPU thread's parked stack in the crash-report format
+// (ret_emu+0x../ret_guest+0x.. words) so the symbolizer resolves it.
+static void DumpGpuThreadStack(void* native_handle) {
+	auto* handle = static_cast<HANDLE>(native_handle);
+	if (handle == nullptr) {
+		return;
+	}
+	if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+		return;
+	}
+	CONTEXT context {};
+	context.ContextFlags = CONTEXT_FULL;
+	if (GetThreadContext(handle, &context) != FALSE) {
+		std::printf("--- GPU thread stall: rip=0x%016llx rsp=0x%016llx",
+		            static_cast<unsigned long long>(context.Rip),
+		            static_cast<unsigned long long>(context.Rsp));
+		DumpModuleName(context.Rip);
+		std::printf(" ---\n");
+		MEMORY_BASIC_INFORMATION info {};
+		int emu_shown = 0, guest_shown = 0;
+		std::printf("  raw=[");
+		int raw_shown = 0;
+		for (size_t w = 0; w < 256; w++) {
+			const auto address = context.Rsp + w * sizeof(uint64_t);
+			if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) == 0 ||
+			    info.State != MEM_COMMIT) {
+				break;
+			}
+			uint64_t word = 0;
+			std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+			if (word >= 0x140000000ull && word < 0x142000000ull) {
+				continue;
+			}
+			if (word >= 0x900000000ull && word < 0x9c0000000ull) {
+				continue;
+			}
+			if (word == 0) {
+				continue;
+			}
+			if (raw_shown < 48) {
+				std::printf("%s", raw_shown == 0 ? "" : " ");
+				if (!DumpModuleName(word)) {
+					std::printf("0x%016llx", static_cast<unsigned long long>(word));
+				}
+				raw_shown++;
+			}
+		}
+		std::printf("]\n");
+		for (size_t w = 0; w < 512 && (emu_shown < 16 || guest_shown < 24); w++) {
+			const auto address = context.Rsp + w * sizeof(uint64_t);
+			if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) == 0 ||
+			    info.State != MEM_COMMIT) {
+				break;
+			}
+			uint64_t word = 0;
+			std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+			if (word >= 0x140000000ull && word < 0x142000000ull && emu_shown < 16) {
+				std::printf("%s ret_emu+0x%llx", emu_shown == 0 ? "  emu=[" : " ",
+				    static_cast<unsigned long long>(word - 0x140000000ull));
+				emu_shown++;
+			} else if (word >= 0x900000000ull && word < 0x9c0000000ull && guest_shown < 24) {
+				std::printf("%s ret_guest+0x%llx", guest_shown == 0 ? "  guest=[" : " ",
+				    static_cast<unsigned long long>(word - 0x900000000ull));
+				guest_shown++;
+			}
+		}
+		if (emu_shown != 0) {
+			std::printf("]\n");
+		}
+		if (guest_shown != 0) {
+			std::printf("]\n");
+		}
+		std::fflush(stdout);
+	}
+	ResumeThread(handle);
+}
+
+// Stall-watchdog diagnostics: one rip line per process thread, so a wait cycle
+// (mutex held by a second parked thread) is visible from the dump alone.
+static void DumpAllThreadsBrief() {
+	const auto pid     = GetCurrentProcessId();
+	const auto self    = GetCurrentThreadId();
+	const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return;
+	}
+	THREADENTRY32 entry {};
+	entry.dwSize = sizeof(entry);
+	std::printf("--- GPU thread stall: all threads ---\n");
+	if (Thread32First(snapshot, &entry) != FALSE) {
+		do {
+			if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self) {
+				continue;
+			}
+			const auto handle = OpenThread(
+			    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+			    entry.th32ThreadID);
+			if (handle == nullptr) {
+				continue;
+			}
+			if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+				CloseHandle(handle);
+				continue;
+			}
+			CONTEXT context {};
+			context.ContextFlags = CONTEXT_CONTROL;
+			if (GetThreadContext(handle, &context) != FALSE) {
+				std::printf("  tid=%lu rip=0x%016llx",
+				            static_cast<unsigned long>(entry.th32ThreadID),
+				            static_cast<unsigned long long>(context.Rip));
+				DumpModuleName(context.Rip);
+				MEMORY_BASIC_INFORMATION info {};
+				int emu_shown = 0;
+				for (size_t w = 0; w < 256 && emu_shown < 8; w++) {
+					const auto address = context.Rsp + w * sizeof(uint64_t);
+					if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) ==
+					        0 ||
+					    info.State != MEM_COMMIT) {
+						break;
+					}
+					uint64_t word = 0;
+					std::memcpy(&word, reinterpret_cast<const void*>(address), sizeof(word));
+					if (word >= 0x140000000ull && word < 0x142000000ull) {
+						std::printf("%s ret_emu+0x%llx", emu_shown == 0 ? " emu=[" : " ",
+						    static_cast<unsigned long long>(word - 0x140000000ull));
+						emu_shown++;
+					}
+				}
+				if (emu_shown != 0) {
+					std::printf("]");
+				}
+				std::printf("\n");
+			}
+			ResumeThread(handle);
+			CloseHandle(handle);
+		} while (Thread32Next(snapshot, &entry) != FALSE);
+	}
+	std::fflush(stdout);
+	CloseHandle(snapshot);
+}
+#endif
+
+static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
+#ifdef _WIN32
+	if (!GpuWatchdogEnabled()) {
+		return;
+	}
+	uint64_t last_iterations = 0;
+	uint64_t last_progress   = 0;
+	uint64_t last_completions = 0;
+	uint64_t last_compiles   = 0;
+	int      stalled_samples = 0;
+	int      dumps           = 0;
+	int      progress_dumps  = 0;
+	int      loading_dumps    = 0;
+	for (;;) {
+		if (gpu->IsStopping()) {
+			return;
+		}
+		std::this_thread::sleep_for(std::chrono::seconds(2));
+		const auto iterations  = g_gpu_thread_iterations.load(std::memory_order_relaxed);
+		const auto progress    = g_gpu_progress.load(std::memory_order_relaxed);
+		const auto completions = g_pm4_completions.load(std::memory_order_relaxed);
+		const auto compiles    = PipelineCompileCount();
+		if (iterations != last_iterations && compiles != last_compiles &&
+		    (progress != last_progress || completions != last_completions)) {
+			stalled_samples = 0;
+			last_iterations = iterations;
+			last_progress   = progress;
+			last_completions = completions;
+			last_compiles   = compiles;
+			continue;
+		}
+		if (iterations == last_iterations && progress == last_progress) {
+			stalled_samples++;
+			// Four identical samples: the GPU thread has not looped for ~8 seconds.
+			if (stalled_samples >= 4 && dumps < 20) {
+				dumps++;
+				stalled_samples = 0;
+			std::printf("--- GPU thread stalled for 8 seconds ---\n");
+			DumpGpuThreadStack(native_handle);
+			std::printf("--- GPU thread stall queues:%s---\n", gpu->StallQueuesString().c_str());
+			if (StallTopologyEnabled()) {
+				std::printf("--- stall topology:%s---\n", gpu->StallTopologyString().c_str());
+				Loader::KytyDumpGuestSyncDiagnostics();
+			}
+			if (GpuWorkTrace::Enabled()) {
+				std::printf("--- GPU work tail (stall) ---\n%s",
+				            GpuWorkTrace::DumpSubmission(0).c_str());
+			}
+			DumpAllThreadsBrief();
+				std::fflush(stdout);
+				last_iterations = iterations;
+				last_progress   = progress;
+				last_completions = completions;
+				last_compiles   = compiles;
+			}
+			continue;
+		}
+		if (iterations != last_iterations && compiles == last_compiles &&
+		    (progress != last_progress || completions != last_completions)) {
+			// The ring presents (flips continue) but compiles nothing: the game's loading
+			// pipeline is stalled on something the emulator never signals. Ten flat
+			// samples: ~20 seconds; dump the parked guest threads.
+			stalled_samples++;
+			if (stalled_samples >= 10 && loading_dumps < 4) {
+				loading_dumps++;
+				stalled_samples = 0;
+			std::printf("--- LOADING STALL: presenting without compiling for 20 seconds"
+			            ": queues:%s---\n",
+			            gpu->StallQueuesString().c_str());
+			if (StallTopologyEnabled()) {
+				std::printf("--- stall topology:%s---\n", gpu->StallTopologyString().c_str());
+				Loader::KytyDumpGuestSyncDiagnostics();
+			}
+			if (GpuWorkTrace::Enabled()) {
+				std::printf("--- GPU work tail (loading) ---\n%s",
+				            GpuWorkTrace::DumpSubmission(0).c_str());
+			}
+			DumpAllThreadsBrief();
+				std::fflush(stdout);
+				last_compiles = PipelineCompileCount();
+			}
+			continue;
+		}
+		// The thread loops (requeues) but completes no PM4 ring: a posted pipeline or
+		// module job, or a cross-pipe gate, never releases. Six flat samples: ~12 seconds.
+		stalled_samples++;
+		if (stalled_samples >= 6 && progress_dumps < 8) {
+			progress_dumps++;
+			stalled_samples = 0;
+		std::printf("--- GPU progress stalled for 12 seconds: queues:%s---\n",
+		            gpu->StallQueuesString().c_str());
+		if (StallTopologyEnabled()) {
+			std::printf("--- stall topology:%s---\n", gpu->StallTopologyString().c_str());
+			// The GPU thread's own parked stack: the brief dump below cannot name it.
+			DumpGpuThreadStack(native_handle);
+				Loader::KytyDumpGuestSyncDiagnostics();
+		}
+		DumpAllThreadsBrief();
+			std::fflush(stdout);
+			last_progress    = g_gpu_progress.load(std::memory_order_relaxed);
+			last_completions = g_pm4_completions.load(std::memory_order_relaxed);
+			last_iterations  = g_gpu_thread_iterations.load(std::memory_order_relaxed);
+			last_compiles   = PipelineCompileCount();
+		}
+	}
+#else
+	(void)gpu;
+	(void)native_handle;
+#endif
+}
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+// The async wait budget is per submission: it starts at the first async suspension of
+// that submission and is not extended by execution time, so a long frame is never
+// mistaken for a slow compile. Once it runs out the ring stops suspending for the rest
+// of the submission and the frame's tail (gate releases and flip) executes.
+constexpr uint32_t kAsyncBudgetSlots = 64;
+struct AsyncBudgetSession {
+	uint64_t sequence    = 0;
+	uint64_t deadline_ns = 0;
+};
+static thread_local uint32_t g_current_queue_id        = 0;
+static thread_local uint64_t g_current_submission_seq  = 0;
+static AsyncBudgetSession    g_async_budget[kAsyncBudgetSlots];
+
+static uint64_t SteadyNowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	    std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+static uint64_t AsyncWaitBudgetNs() {
+	static const uint64_t budget_ns = [] {
+		const char* text = std::getenv("KYTY_ASYNC_WAIT_MS");
+		const auto  ms   = text != nullptr ? std::strtoull(text, nullptr, 10) : 3000ull;
+		return (ms == 0 ? 3000ull : ms) * 1000000ull;
+	}();
+	return budget_ns;
+}
+
+// True once this submission has waited for async compiles for the whole budget: callers
+// stop suspending on a pending compile and let the frame (and its flip) finish. The
+// compile job keeps running and later frames use it.
+bool Pm4AsyncBudgetExhausted() {
+	if (g_current_execution == nullptr || g_current_submission_seq == 0 ||
+	    g_current_queue_id >= kAsyncBudgetSlots) {
+		return false;
+	}
+	auto&      session = g_async_budget[g_current_queue_id];
+	const auto now     = SteadyNowNs();
+	if (session.sequence != g_current_submission_seq) {
+		session.sequence    = g_current_submission_seq;
+		session.deadline_ns = now + AsyncWaitBudgetNs();
+		return false;
+	}
+	return now >= session.deadline_ns;
+}
+
+// Cancels a suspension that was requested before the wait budget ran out, so the PM4
+// stream continues past the packet instead of re-executing it. The pipeline/module job
+// posted by the caller is left running.
+void CancelCurrentPm4Suspend() {
+	if (g_current_execution == nullptr) {
+		return;
+	}
+	g_current_execution->m_suspended     = false;
+	g_current_execution->m_suspend_reason = Pm4SuspendReason::None;
+}
+
+// Suspends the PM4 ring executing on this thread, so a long operation (driver pipeline
+// compilation) can continue elsewhere while the GPU thread keeps flipping and draining
+// other queues. False when no ring is executing: callers fall back to blocking inline work.
+bool SuspendCurrentPm4() {
+	if (g_current_execution == nullptr) {
+		return false;
+	}
+	g_current_execution->m_suspended    = true;
+	g_current_execution->m_suspend_reason = Pm4SuspendReason::AsyncPipeline;
+	return true;
+}
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
 	m_thread = std::jthread(ThreadRun, this);
+	m_watchdog =
+	    std::jthread(GpuWatchdogRun, this, static_cast<void*>(m_thread.native_handle()));
 }
 
 GuestGpu::~GuestGpu() {
@@ -66,6 +491,190 @@ void GuestGpu::Shutdown() {
 bool GuestGpu::IsStopping() {
 	Common::LockGuard lock(m_queue_mutex);
 	return m_stopping;
+}
+
+std::string GuestGpu::StallQueuesString() {
+	if (!m_queue_mutex.TryLock()) {
+		return " (queue lock held)";
+	}
+	std::string out =
+	    fmt::format(" submissions={} commands={} flip_preps={}", m_submission_count,
+	                m_pending_commands.load(std::memory_order_acquire), m_flip_preps.size());
+	for (uint32_t id = 0; id < QueueCount; id++) {
+		auto& queue = m_queues[id];
+		if (!queue.empty()) {
+			out += fmt::format(" q{}={}{}", id, queue.size(),
+			                   queue.front().blocked ? "B" : "");
+		}
+	}
+	m_queue_mutex.Unlock();
+	return out;
+}
+
+// FNV-1a over a command buffer (capped): a stall dump compares it with the
+// enqueue hash to name a chain the guest rewrote (jump patch, rewind arm, a new
+// frame batch) while the borrowed live span sat queued.
+static uint64_t HashCommandDwords(std::span<const uint32_t> commands) {
+	constexpr uint64_t cap = 65536;
+	uint64_t           hash = 1469598103934665603ull;
+	const auto         count = std::min<uint64_t>(commands.size(), cap);
+	for (uint64_t i = 0; i < count; i++) {
+		hash ^= commands[i];
+		hash *= 1099511628211ull;
+	}
+	return hash;
+}
+
+std::string GuestGpu::StallTopologyString() {
+	// A submission snapshot: the buffer-stack cursors are spans, so only pointers,
+	// sizes and offsets are copied under the queue lock; the packets themselves are
+	// read live from guest memory below, outside the lock (the GPU thread keeps it).
+	struct CursorCopy {
+		const uint32_t* base   = nullptr;
+		uint32_t        size   = 0;
+		uint32_t        offset = 0;
+	};
+	struct EntryCopy {
+		uint32_t                queue_id       = 0;
+		bool                    front          = false;
+		Pm4SuspendReason        reason         = Pm4SuspendReason::None;
+		bool                    rewind_wait    = false;
+		uint64_t                hash_enqueue   = 0;
+		CursorCopy              root           = {};
+		std::vector<CursorCopy> cursors;
+	};
+	std::vector<EntryCopy> entries;
+	if (!m_queue_mutex.TryLock()) {
+		return " (queue lock held)";
+	}
+	for (uint32_t id = 0; id < QueueCount; id++) {
+		auto& queue = m_queues[id];
+		for (size_t i = 0; i < queue.size() && i < 8; i++) {
+			const auto& submission = queue[i];
+			if (submission.type != SubmissionType::Commands) {
+				continue;
+			}
+			EntryCopy entry;
+			entry.queue_id     = id;
+			entry.front        = i == 0;
+			entry.reason       = submission.execution.m_suspend_reason;
+			entry.rewind_wait  = submission.execution.m_rewind_wait;
+			entry.hash_enqueue = submission.hash_enqueue;
+			entry.root         = {submission.commands.data(),
+			                       static_cast<uint32_t>(submission.commands.size()), 0};
+			for (const auto& cursor: submission.execution.m_buffer_stack) {
+				entry.cursors.push_back({cursor.commands.data(),
+				                         static_cast<uint32_t>(cursor.commands.size()),
+				                         cursor.offset_dw});
+			}
+			entries.push_back(std::move(entry));
+		}
+	}
+	m_queue_mutex.Unlock();
+
+	// Every label release the snapshotted submissions carry, for the wait correlation.
+	struct ReleaseCopy {
+		uint64_t address = 0;
+		uint64_t data    = 0;
+		size_t   entry   = 0;
+	};
+	std::vector<ReleaseCopy> releases;
+	std::string              out;
+	for (size_t index = 0; index < entries.size(); index++) {
+		auto& entry = entries[index];
+		out += fmt::format(" q{}[{}] reason={} rewind={} stack={} hash={}", entry.queue_id,
+		                   entry.front ? "front" : "behind", static_cast<uint32_t>(entry.reason),
+		                   static_cast<int>(entry.rewind_wait), entry.cursors.size(),
+		                   entry.hash_enqueue);
+		if (entry.hash_enqueue != 0) {
+			const auto live = HashCommandDwords({entry.root.base, entry.root.size});
+			out += fmt::format(" live=0x{:016x}{}", live,
+			                   live == entry.hash_enqueue ? "" : " (REWRITTEN)");
+		}
+		for (size_t c = 0; c < entry.cursors.size(); c++) {
+			const auto& cursor = entry.cursors[c];
+			out += fmt::format("\n  c{} base=0x{:016x} size={} off={}", c,
+			                   reinterpret_cast<uint64_t>(cursor.base), cursor.size,
+			                   cursor.offset);
+		}
+		// The suspension packet itself: the cursor's offset names it for the top cursor.
+		uint64_t wait_address = 0;
+		if (!entry.cursors.empty()) {
+			const auto& top     = entry.cursors.back();
+			const auto* packet  = top.base + top.offset;
+			if (top.offset + 8 <= top.size) {
+				const auto header = packet[0] & ~1u;
+				const auto opcode = (header >> 8u) & 0xffu;
+				out += fmt::format("\n  suspend packet=0x{:08x} op=0x{:02x}", header, opcode);
+				if (opcode == 0x93u || opcode == 0x3cu) { // IT_WAIT_REG_MEM[_64]
+					const bool      wide     = opcode == 0x93u;
+					const uint32_t align     = wide ? 0x7u : 0x3u;
+					const auto      ctrl     = packet[1];
+					const auto      ref      = wide ? (uint64_t {packet[4]} | (uint64_t {packet[5]} << 32))
+					                               : uint64_t {packet[4]};
+					const auto      mask     = wide ? (uint64_t {packet[6]} | (uint64_t {packet[7]} << 32))
+					                               : uint64_t {packet[6]};
+					wait_address    = (packet[2] & ~uint64_t {align}) |
+					                  (uint64_t {packet[3] & 0x3ffffu} << 32);
+					const auto func = ctrl & 0x7u;
+					uint64_t value  = 0;
+					if (wait_address != 0) {
+						const volatile auto* spot = reinterpret_cast<const volatile uint8_t*>(
+							static_cast<uintptr_t>(wait_address));
+						for (uint32_t b = 0; b < (wide ? 8u : 4u); b++) {
+							value |= uint64_t {spot[b]} << (8u * b);
+						}
+					}
+					out += fmt::format(" addr=0x{:016x} value=0x{:016x} ref=0x{:016x}"
+					                   " mask=0x{:016x} func={} satisfied={}",
+					                   wait_address, value, ref, mask, func,
+					                   static_cast<int>(TestWaitRegMemValue(value, ref, mask, func)));
+				} else if (opcode == 0x59u) { // IT_REWIND
+					out += fmt::format(" armed={}", static_cast<int>((packet[1] & 0x80000000u) != 0));
+				}
+			}
+		}
+		// The label releases this submission carries: slide over every dword (the
+		// strict packet walk desyncs on handler-consumed chains; see ScanSubmissionGates).
+		// Packets at offsets below the top cursor's suspension point have executed.
+		int      printed = 0;
+		uint64_t carried = 0;
+		for (const auto& cursor: entry.cursors) {
+			constexpr uint64_t budget = 65536;
+			const auto size = std::min<uint64_t>(cursor.size, budget);
+			const bool top_cursor = &cursor == &entry.cursors.back();
+			for (uint64_t off = top_cursor ? cursor.offset : 0; off + 7 < size; off++) {
+				if ((cursor.base[off] & ~1u) != 0xc0064900u) { // IT_RELEASE_MEM
+					continue;
+				}
+				const auto address =
+				    (cursor.base[off + 3] & ~0x3u) | (uint64_t {cursor.base[off + 4]} << 32);
+				const auto data = cursor.base[off + 5] | (uint64_t {cursor.base[off + 6]} << 32);
+				releases.push_back({address, data, index});
+				carried++;
+				if (printed < 12) {
+					out += fmt::format("\n  release addr=0x{:016x} data=0x{:016x}", address, data);
+					printed++;
+				}
+			}
+		}
+		out += fmt::format("\n  releases carried={} collected={}", carried, releases.size());
+		// Name the queued submissions that release what this front waits on.
+		if (entry.front && wait_address != 0) {
+			std::string writers;
+			for (const auto& release: releases) {
+				if (release.address == wait_address) {
+					writers += fmt::format(" q{}[{}]{}", entries[release.entry].queue_id,
+					                       entries[release.entry].front ? "front" : "behind",
+					                       release.entry == index ? "(self)" : "");
+				}
+			}
+			out += fmt::format("\n  wait 0x{:016x} released by:{}", wait_address,
+			                   writers.empty() ? " (NO QUEUED RELEASE)" : writers);
+		}
+		out += "\n";
+	}
+	return entries.empty() ? " (no queued commands)" : out;
 }
 
 void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
@@ -95,8 +704,7 @@ void GuestGpu::ProcessCommands() {
 	}
 }
 
-void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
-	EXIT_IF(!command);
+void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {	EXIT_IF(!command);
 	if (IsGpuThread()) {
 		command();
 		return;
@@ -107,6 +715,42 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		done.release();
 	});
 	done.acquire();
+}
+
+void GuestGpu::RunPrefetch() {
+	if (!PrefetchEnabled()) {
+		return;
+	}
+	for (int sweep = 0; sweep < PrefetchSweepsPerPick; sweep++) {
+		PrefetchRequest request;
+		{
+			Common::LockGuard lock(m_queue_mutex);
+			if (m_prefetch_requests.empty()) {
+				return;
+			}
+			request = std::move(m_prefetch_requests.front());
+			m_prefetch_requests.pop_front();
+			if (!request.reset) {
+				EXIT_IF(m_prefetch_pending_dw < request.commands.size());
+				m_prefetch_pending_dw -= request.commands.size();
+			}
+		}
+		EXIT_IF(request.queue_id >= QueueCount);
+		auto& shadow = m_prefetch_cp[request.queue_id];
+		if (shadow == nullptr) {
+			const auto interrupt_event_id =
+			    request.queue_id == 0
+			        ? 0
+			        : static_cast<int>(ComputeQueueBase + request.queue_id - 1);
+			shadow = std::make_unique<CommandProcessor>(m_renderer, interrupt_event_id);
+		}
+		if (request.reset) {
+			// Mirrors CommandProcessor::Reset at the frame boundary on the real queue.
+			shadow->Reset();
+			continue;
+		}
+		shadow->PrefetchScan(request.commands);
+	}
 }
 
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
@@ -236,6 +880,12 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		if (Pm4SuspendTraceEnabled()) {
+			LOGF("\tFLIPT pm4 suspend: REWIND invalid (loop pending)\n");
+		}
+		EXIT_IF(g_current_execution == nullptr);
+		g_current_execution->m_rewind_wait   = true;
+		g_current_execution->m_suspend_reason = Pm4SuspendReason::Rewind;
 		SuspendPm4();
 	}
 }
@@ -263,6 +913,15 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		if (g_current_execution != nullptr) {
+			g_current_execution->m_suspend_reason = Pm4SuspendReason::WaitRegMem;
+		}
+		if (Pm4SuspendTraceEnabled()) {
+			LOGF("\tFLIPT pm4 suspend: WAIT_REG_MEM addr=0x%016" PRIx64 " value=0x%016" PRIx64
+			     " ref=0x%016" PRIx64 " mask=0x%016" PRIx64 " func=%u\n",
+			     reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(*addr),
+			     static_cast<uint64_t>(ref), static_cast<uint64_t>(mask), func);
+		}
 		SuspendPm4();
 	}
 }
@@ -276,6 +935,13 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		if (g_current_execution != nullptr) {
+			g_current_execution->m_suspend_reason = Pm4SuspendReason::MemSemaphore;
+		}
+		if (Pm4SuspendTraceEnabled()) {
+			LOGF("\tFLIPT pm4 suspend: MEM_SEMAPHORE addr=0x%016" PRIx64 " counter=0\n",
+			     reinterpret_cast<uint64_t>(counter));
+		}
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -309,6 +975,13 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	for (uint32_t i = 0; i < dw_num; i++) {
 		*output = src[i];
 		output += !write_one_address;
+	}
+	if (Pm4SuspendTraceEnabled()) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 100000 && dw_num != 0) {
+			LOGF("\tFLIPT write_data: dst=0x%016" PRIx64 " value=0x%08" PRIx32 " dw_num=%u\n",
+			     dst, src[0], dw_num);
+		}
 	}
 }
 
@@ -391,10 +1064,184 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	                        dst_gds, src_gds);
 }
 
+// Diagnostics: the cross-pipe gate packets a submitted ring contains, so a stalled frame
+// batch shows which pipe waits which gate label and which queued submission would write
+// it. Gates are the frame-counter label block the batches release and wait on. Slides
+// over every dword instead of packet-walking and follows indirect-buffer chains: a
+// submission can chain buffers whose handler-consumed sizes desync a strict walk, while
+// the exact-header match below stays put. The gate-block address filter keeps false
+// positives silent.
+static void ScanSubmissionGates(uint32_t queue_id, std::span<const uint32_t> commands, int depth) {
+	static std::atomic<uint32_t> logged {0};
+	static std::atomic<uint32_t> dumped {0};
+	static std::atomic<uint32_t> dumped_big {0};
+	if (depth > 12 || logged.load(std::memory_order_relaxed) >= 50000 ||
+	    commands.size() < 2) {
+		return;
+	}
+	if (depth == 0) {
+		const bool dump_small = dumped.fetch_add(1, std::memory_order_relaxed) < 4;
+		const bool dump_big = commands.size() > 1000 &&
+		                       dumped_big.fetch_add(1, std::memory_order_relaxed) < 16;
+		if (dump_small || dump_big) {
+			std::string raw;
+			for (uint32_t i = 0; i < commands.size() && i < 32; i++) {
+				raw += fmt::format("{:08x} ", commands[i]);
+			}
+			LOGF("\tFLIPT raw: q=%u dw=%zu head=[%s]\n", queue_id, commands.size(), raw.c_str());
+		}
+	} else if (depth == 1) {
+		static std::atomic<uint32_t> dumped_chain {0};
+		if (dumped_chain.fetch_add(1, std::memory_order_relaxed) < 24) {
+			std::string raw;
+			for (uint32_t i = 0; i < commands.size() && i < 40; i++) {
+				raw += fmt::format("{:08x} ", commands[i]);
+			}
+			LOGF("\tFLIPT chain: q=%u dw=%zu head=[%s]\n", queue_id, commands.size(),
+			     raw.c_str());
+		}
+	}
+	const auto log_line = [&]() { logged.fetch_add(1, std::memory_order_relaxed); };
+	const auto in_gate_block = [](uint64_t address) {
+		// The frame-counter label block: 0x1004278000-style labels (0x10_0427_xxxx).
+		return address >= 0x1004200000ull && address < 0x1004300000ull;
+	};
+	// Each case checks its own packet bounds: a shared off+7 bound would miss the
+	// short chain packets that close a small submission.
+	for (uint32_t off = 0; off + 1 < commands.size(); off++) {
+		// Predicated packets carry the predicate in bit 0; the CP masks it before dispatch.
+		const auto header = commands[off] & ~1u;
+		const auto opcode  = (header >> 8u) & 0xffu;
+		const auto* payload = commands.data() + off + 1;
+		switch (opcode) {
+			case 0x49u: // IT_RELEASE_MEM
+				if (header == 0xc0064900u && off + 6 < commands.size()) {
+					const auto address =
+					    (payload[2] & ~0x3u) | (static_cast<uint64_t>(payload[3]) << 32u);
+					if (in_gate_block(address)) {
+						const auto datum =
+						    payload[4] | (static_cast<uint64_t>(payload[5]) << 32u);
+						log_line();
+						LOGF("\tFLIPT scan: q=%u release addr=0x%016" PRIx64
+						     " data=0x%016" PRIx64 " int_sel=%u\n",
+						     queue_id, address, datum, (payload[1] >> 24u) & 0x7u);
+					}
+				}
+				break;
+			case 0x3cu: // IT_WAIT_REG_MEM
+			case 0x93u: // IT_WAIT_REG_MEM_64
+				if ((header == 0xc0053c00u || header == 0xc0079300u) &&
+				    off + 6 < commands.size()) {
+					const auto address = (payload[1] & ~0x7u) |
+					                     (static_cast<uint64_t>(payload[2] & 0x3ffffu) << 32u);
+					if (in_gate_block(address)) {
+						log_line();
+						LOGF("\tFLIPT scan: q=%u wait addr=0x%016" PRIx64
+						     " ref=0x%016" PRIx64 " ctrl=0x%08" PRIx32 "\n",
+						     queue_id, address,
+						     payload[3] | (static_cast<uint64_t>(payload[4]) << 32u),
+						     payload[0]);
+					}
+				}
+				break;
+			case 0x59u: // IT_REWIND
+				if (header == 0xc0005900u && off + 1 < commands.size()) {
+					log_line();
+					LOGF("\tFLIPT scan: q=%u rewind valid=%d payload=0x%08" PRIx32 "\n",
+					     queue_id, static_cast<int>((payload[0] & 0x80000000u) != 0),
+					     payload[0]);
+				}
+				break;
+			case 0x3fu: { // IT_INDIRECT_BUFFER, or a branch when the length is 14
+				const auto len = Pm4::PacketSizeDw(header);
+				if (len == 14u && off + 13 < commands.size()) {
+					// A branch: log the compare and walk both targets.
+					const auto compare =
+					    (payload[1] & 0xfffffff8u) | (static_cast<uint64_t>(payload[2]) << 32u);
+					const auto reference =
+					    payload[5] | (static_cast<uint64_t>(payload[6]) << 32u);
+					const auto function = (payload[0] >> 8u) & 0x7u;
+					log_line();
+					LOGF("\tFLIPT scan: q=%u branch compare=0x%016" PRIx64
+					     " ref=0x%016" PRIx64 " func=%u\n",
+					     queue_id, compare, reference, function);
+					const auto* then_buffer = reinterpret_cast<const uint32_t*>(
+					    (payload[7] & 0xfffffffcu) | (static_cast<uint64_t>(payload[8]) << 32u));
+					const auto then_num_dw = payload[9] & 0xfffffu;
+					if (then_buffer != nullptr && then_num_dw != 0) {
+						ScanSubmissionGates(queue_id, {then_buffer, then_num_dw}, depth + 1);
+					}
+					const auto* else_buffer = reinterpret_cast<const uint32_t*>(
+					    (payload[10] & 0xfffffffcu) | (static_cast<uint64_t>(payload[11]) << 32u));
+					const auto else_num_dw = payload[12] & 0xfffffu;
+					if (else_buffer != nullptr && else_num_dw != 0) {
+						ScanSubmissionGates(queue_id, {else_buffer, else_num_dw}, depth + 1);
+					}
+				} else if (len == 4u && off + 3 < commands.size()) {
+					const auto* indirect_buffer = reinterpret_cast<const uint32_t*>(
+					    (payload[0] & ~0x3u) | (static_cast<uint64_t>(payload[1]) << 32u));
+					const auto indirect_num_dw = payload[2] & 0xfffffu;
+					if (indirect_buffer != nullptr && indirect_num_dw != 0) {
+						ScanSubmissionGates(queue_id, {indirect_buffer, indirect_num_dw},
+						                    depth + 1);
+					}
+				}
+				break;
+			}
+			default: break;
+		}
+	}
+}
+
 void GuestGpu::Enqueue(Submission submission) {
+	static std::atomic<uint64_t> next_sequence {0};
+	submission.sequence = next_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (StallTopologyEnabled() && submission.type == SubmissionType::Commands) {
+		submission.hash_enqueue = HashCommandDwords(submission.commands);
+	}
+	if (Pm4SuspendTraceEnabled()) {
+		static std::atomic<uint32_t> enqueued {0};
+		if (enqueued.fetch_add(1, std::memory_order_relaxed) < 100000) {
+			LOGF("\tFLIPT enqueue: queue=%u type=%d dwords=%zu\n", submission.queue_id,
+			     static_cast<int>(submission.type), submission.commands.size());
+		}
+		if (submission.type == SubmissionType::Commands) {
+			ScanSubmissionGates(submission.queue_id, submission.commands, 0);
+		}
+	}
+	// Speculation: copy the span outside the queue lock. The GPU thread later walks it
+	// through a shadow processor and posts the dispatches' compile jobs before execution
+	// reaches them. The copy is bounded; anything larger simply is not speculated.
+	PrefetchRequest prefetch_request;
+	bool            prefetch_copy = false;
+	if (PrefetchEnabled() && submission.type == SubmissionType::Commands &&
+	    submission.commands.size() >= 2 &&
+	    submission.commands.size() <= PrefetchSpanLimitDw) {
+		prefetch_request.queue_id = submission.queue_id;
+		prefetch_request.commands.assign(submission.commands.begin(), submission.commands.end());
+		prefetch_copy = true;
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
-	m_queues[submission.queue_id].push_back(std::move(submission));
+	if (PrefetchEnabled()) {
+		if (prefetch_copy &&
+		    m_prefetch_pending_dw + prefetch_request.commands.size() <= PrefetchBacklogLimitDw) {
+			m_prefetch_pending_dw += prefetch_request.commands.size();
+			m_prefetch_requests.push_back(std::move(prefetch_request));
+		} else if (submission.type == SubmissionType::SuspendPoint) {
+			// The real CP is reset at the frame boundary; the shadow follows it.
+			PrefetchRequest reset_request;
+			reset_request.queue_id = submission.queue_id;
+			reset_request.reset    = true;
+			m_prefetch_requests.push_back(std::move(reset_request));
+		}
+	}
+	if (submission.type == SubmissionType::FlipPreparation) {
+		// The always-drained control-plane lane: never blocked behind a gfx front.
+		m_flip_preps.push_back(std::move(submission));
+	} else {
+		m_queues[submission.queue_id].push_back(std::move(submission));
+	}
 	m_submission_count++;
 	m_work_available.Signal();
 }
@@ -418,6 +1265,63 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 
 	for (;;) {
+		g_gpu_thread_iterations.fetch_add(1, std::memory_order_relaxed);
+		// Run speculative compiles ahead of the ring: while this thread was occupied (or
+		// waiting on its own compile), newly enqueued submissions have had time to queue,
+		// so their dispatches' modules can be built before execution reaches them.
+		gpu->RunPrefetch();
+		if (Pm4SuspendTraceEnabled()) {
+			static std::atomic<uint64_t> next_heartbeat_ns {0};
+			const uint64_t              now = Common::SteadyNs();
+			if (now >= next_heartbeat_ns.load(std::memory_order_relaxed)) {
+				next_heartbeat_ns.store(now + 2000000000, std::memory_order_relaxed);
+				Common::LockGuard lock(gpu->m_queue_mutex);
+				size_t queued = 0, blocked = 0;
+				std::string queues;
+				for (uint32_t id = 0; id < QueueCount; id++) {
+					auto& queue = gpu->m_queues[id];
+					if (queue.empty()) {
+						continue;
+					}
+					queued += queue.size();
+					if (queue.front().blocked) {
+						blocked++;
+					}
+					queues += fmt::format(" q{}={}{}", id, queue.size(),
+					                      queue.front().blocked ? "B" : "");
+				}
+				LOGF("\tFLIPT gpu heartbeat: iters=%llu submissions=%u queued=%zu"
+				     " blocked-fronts=%zu commands=%u processing=%d flip_preps=%zu queues:%s\n",
+				     static_cast<unsigned long long>(
+				         g_gpu_thread_iterations.load(std::memory_order_relaxed)),
+				     gpu->m_submission_count, queued, blocked,
+				     gpu->m_pending_commands.load(), static_cast<int>(gpu->m_processing),
+			     gpu->m_flip_preps.size(), queues.c_str());
+			}
+		}
+		if (StallHeartbeatEnabled()) {
+			// A cheap pick-loop heartbeat (no per-event traces): names the round-robin
+			// cursor and every queue front's type, so a stall dump pair shows whether
+			// picks happen and which front the pick loop refuses.
+			static std::atomic<uint64_t> next_pick_heartbeat_ns {0};
+			const uint64_t              now = Common::SteadyNs();
+			if (now >= next_pick_heartbeat_ns.load(std::memory_order_relaxed)) {
+				next_pick_heartbeat_ns.store(now + 2000000000, std::memory_order_relaxed);
+				Common::LockGuard lock(gpu->m_queue_mutex);
+				std::string queues;
+				for (uint32_t id = 0; id < QueueCount; id++) {
+					auto& queue = gpu->m_queues[id];
+					if (!queue.empty()) {
+						queues += fmt::format(" q{}={}/{}{}", id, queue.size(),
+						                      static_cast<int>(queue.front().type),
+						                      queue.front().blocked ? "B" : "");
+					}
+				}
+				std::printf("--- gpu heartbeat: next_queue=%u queues:%s---\n",
+				            gpu->m_next_queue, queues.c_str());
+				std::fflush(stdout);
+			}
+		}
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
@@ -432,12 +1336,26 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_processing = false;
 				gpu->m_idle.SignalAll();
 				should_stop = true;
-			} else if (!gpu->m_commands.empty()) {
-				command = std::move(gpu->m_commands.front());
+		} else if (!gpu->m_commands.empty()) {
+			if (Pm4SuspendTraceEnabled()) {
+				static std::atomic<uint32_t> pops {0};
+				if (pops.fetch_add(1, std::memory_order_relaxed) < 100000) {
+					LOGF("\tFLIPT gpu command-priority pop (queues starve)\n");
+				}
+			}
+			command = std::move(gpu->m_commands.front());
 				gpu->m_commands.pop_front();
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 				gpu->m_processing = true;
 			} else {
+				// The control-plane lane drains first, so flip preparations are never
+				// starved by a blocked gfx front while cross-pipe waits resolve.
+				if (!gpu->m_flip_preps.empty()) {
+					submission = std::move(gpu->m_flip_preps.front());
+					gpu->m_flip_preps.pop_front();
+					gpu->m_submission_count--;
+					gpu->m_processing = true;
+				} else {
 				int selected_queue = -1;
 				for (uint32_t offset = 0; offset < QueueCount; offset++) {
 					const auto id = (gpu->m_next_queue + offset) % QueueCount;
@@ -446,7 +1364,58 @@ void GuestGpu::ThreadRun(void* data) {
 						break;
 					}
 				}
-				if (selected_queue < 0) {
+			if (selected_queue >= 0) {
+			auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
+			if (Pm4SuspendTraceEnabled()) {
+				static std::atomic<uint32_t> picks {0};
+				if (picks.fetch_add(1, std::memory_order_relaxed) < 100000) {
+					LOGF("\tFLIPT gpu select: queue=%u size=%zu\n", selected_queue, queue.size());
+				}
+			}
+			submission  = std::move(queue.front());
+				queue.pop_front();
+				gpu->m_submission_count--;
+				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
+				gpu->m_processing = true;
+			} else {
+				// Head-of-line unblocking: a cross-pipe wait at a queue front blocks the
+				// writers queued behind it on the same queue, so the wait chain never gets
+				// its increment. Process one queued-behind submission, out of order, while
+				// the fronts stay blocked.
+				static const bool hol_unblock =
+				    std::getenv("KYTY_HOL_UNBLOCK") != nullptr;
+				bool picked = false;
+				if (hol_unblock) {
+					for (uint32_t offset = 0; offset < QueueCount && !picked; offset++) {
+						const auto id = (gpu->m_next_queue + offset) % QueueCount;
+						auto&      queue2 = gpu->m_queues[id];
+						if (queue2.size() >= 2) {
+							// The out-of-order pick needs the front's pending base
+							// assignments to see the state it would after the front runs.
+							GuestGpu::ApplyPendingBasePackets(gpu->GetProcessor(id),
+							                                  queue2.front());
+							submission           = std::move(queue2[1]);
+							submission.rear_front = false;
+							queue2.erase(queue2.begin() + 1);
+							gpu->m_submission_count--;
+							// Rotate past this queue so a suspending rear pick does not
+							// monopolize the unblock slot.
+							gpu->m_next_queue = (id + 1) % QueueCount;
+							gpu->m_processing = true;
+							picked = true;
+							if (Pm4SuspendTraceEnabled()) {
+								static std::atomic<uint32_t> rears {0};
+								if (rears.fetch_add(1, std::memory_order_relaxed) < 4096) {
+									LOGF("\tFLIPT gpu hol-unblock: queue=%u\n", id);
+								}
+							}
+						}
+					}
+				}
+				if (!picked) {
+					if (Pm4SuspendTraceEnabled()) {
+						LOGF("\tFLIPT gpu all-fronts-blocked: waiting 100ms\n");
+					}
 					gpu->m_processing = false;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
@@ -456,12 +1425,8 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 					continue;
 				}
-				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
-				submission  = std::move(queue.front());
-				queue.pop_front();
-				gpu->m_submission_count--;
-				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
-				gpu->m_processing = true;
+			}
+			}
 			}
 		}
 		if (should_stop) {
@@ -476,7 +1441,8 @@ void GuestGpu::ThreadRun(void* data) {
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				command();
 			}
-
+			g_gpu_progress.fetch_add(1, std::memory_order_relaxed);
+		
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
 			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -488,25 +1454,175 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			g_current_queue_id       = submission.queue_id;
+			g_current_submission_seq = submission.sequence;
 			return gpu->Process(submission);
 		}();
 
-		Common::LockGuard lock(gpu->m_queue_mutex);
-		if (!complete) {
-			submission.blocked = true;
-			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
-			gpu->m_submission_count++;
-		} else {
-			for (auto& queue: gpu->m_queues) {
-				if (!queue.empty()) {
-					queue.front().blocked = false;
+		// A suspend point released while the queue lock is up: drained out of order below.
+		std::vector<Submission> drained_points;
+		{
+			Common::LockGuard lock(gpu->m_queue_mutex);
+			if (!complete) {
+				if (Pm4SuspendTraceEnabled()) {
+					static std::atomic<uint32_t> requeued {0};
+					if (requeued.fetch_add(1, std::memory_order_relaxed) < 50000) {
+						uint32_t packet = 0, opcode = 0xff, off = 0, total = 0;
+						size_t  depth = submission.execution.m_buffer_stack.size();
+						if (!submission.execution.m_buffer_stack.empty()) {
+							const auto& cursor = submission.execution.m_buffer_stack.back();
+							off   = cursor.offset_dw;
+							total = static_cast<uint32_t>(cursor.commands.size());
+							if (off < total) {
+								packet = cursor.commands[off];
+								opcode = (packet >> 8u) & 0xffu;
+							}
+						}
+						LOGF("\tFLIPT pm4 requeue-blocked: queue=%u type=%d reason=%u"
+						     " packet=0x%08" PRIx32 " op=0x%02" PRIx32 " off=%u/%u depth=%zu\n",
+						     submission.queue_id, static_cast<int>(submission.type),
+						     static_cast<uint32_t>(submission.execution.m_suspend_reason), packet,
+						     opcode, off, total, depth);
+					}
+				}
+				// KYTY_STALL_TOPOLOGY: whether a ring waiting on an async compile advances
+				// its cursor between retries (slow forward progress) or livelocks at one
+				// packet (the retry never resolves the same dependency). Sampled once a
+				// second so the GPU thread is not perturbed.
+				if (StallTopologyEnabled() &&
+				    submission.execution.m_suspend_reason == Pm4SuspendReason::AsyncPipeline) {
+					static std::atomic<uint64_t> next_ns {0};
+					static uint32_t              last_off[QueueCount] {};
+					static uint32_t              last_total[QueueCount] {};
+					static uint8_t               seen[QueueCount] {};
+					constexpr uint64_t           interval_ns = 1000000000ull;
+					uint32_t                     off = 0, total = 0;
+					if (!submission.execution.m_buffer_stack.empty()) {
+						const auto& cursor = submission.execution.m_buffer_stack.back();
+						off   = cursor.offset_dw;
+						total = static_cast<uint32_t>(cursor.commands.size());
+					}
+					const auto now  = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(
+					        std::chrono::steady_clock::now().time_since_epoch()).count());
+					auto due = next_ns.load(std::memory_order_relaxed);
+					if (now >= due && next_ns.compare_exchange_strong(due, now + interval_ns,
+					                                                  std::memory_order_relaxed)) {
+						const auto queue = submission.queue_id;
+						const bool same  = queue < QueueCount && seen[queue] != 0 &&
+						                  last_off[queue] == off && last_total[queue] == total;
+						LOGF("\tFLIPT async-requeue: queue=%u off=%u/%u depth=%zu same=%d\n",
+						     queue, off, total, submission.execution.m_buffer_stack.size(),
+						     static_cast<int>(same));
+						if (queue < QueueCount) {
+							last_off[queue]   = off;
+							last_total[queue] = total;
+							seen[queue]       = 1;
+						}
+					}
+				}
+				// An unarmed rewind is the CP idling at the ring wrap, not a data
+				// dependency: the lap is drained. The suspend points directly behind the
+				// front name that same lap boundary, so they have been reached in every
+				// sense that the guest can observe, and holding them behind the idling
+				// front deadlocks the ring filler on its semaphore (nothing then re-arms
+				// the rewind). Run them out of order, but only until a command
+				// submission: its own lap has not run yet.
+				if (submission.type == SubmissionType::Commands &&
+				    submission.execution.m_rewind_wait && submission.rear_front) {
+					// The front is popped while it runs: queue[0] is the submission behind it.
+					auto& queue = gpu->m_queues[submission.queue_id];
+					size_t extracted = 0;
+					while (extracted < queue.size() &&
+					       queue[extracted].type == SubmissionType::SuspendPoint) {
+						extracted++;
+					}
+					for (size_t i = 0; i < extracted; i++) {
+						drained_points.push_back(std::move(queue.front()));
+						queue.pop_front();
+						gpu->m_submission_count--;
+					}
+					if (Pm4SuspendTraceEnabled() && extracted != 0) {
+						static std::atomic<uint32_t> drained {0};
+						if (drained.fetch_add(1, std::memory_order_relaxed) < 4096) {
+							LOGF("\tFLIPT pm4 rewind-drained: queue=%u points=%zu\n",
+							     submission.queue_id, extracted);
+						}
+					}
+				}
+				submission.blocked = true;
+				auto& requeue = gpu->m_queues[submission.queue_id];
+				if (submission.rear_front) {
+					requeue.push_front(std::move(submission));
+				} else {
+					// An out-of-order pick suspended too: it returns behind the blocked front.
+					requeue.insert(requeue.begin() + 1, std::move(submission));
+				}
+				gpu->m_submission_count++;
+			} else {
+				for (auto& queue: gpu->m_queues) {
+					if (!queue.empty()) {
+						queue.front().blocked = false;
+					}
+				}
+				g_gpu_progress.fetch_add(1, std::memory_order_relaxed);
+							if (submission.type == SubmissionType::Commands) {
+					g_pm4_completions.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
+			gpu->m_processing = false;
+			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+				gpu->m_idle.SignalAll();
+			}
 		}
-		gpu->m_processing = false;
-		if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
-			gpu->m_idle.SignalAll();
+		for (auto& point: drained_points) {
+			// The suspend point's own processing: age caches and release the filler.
+			(void)gpu->Process(point);
+			g_gpu_progress.fetch_add(1, std::memory_order_relaxed);
+				}
+	}
+}
+
+// Applies a blocked front's pending base assignments to its queue's CP (see the header):
+// the out-of-order pick behind it must see the same bases it would after the front runs.
+void GuestGpu::ApplyPendingBasePackets(CommandProcessor& cp, const Submission& front) {
+	const auto apply = [&](std::span<const uint32_t> commands, uint32_t begin) {
+		for (uint32_t off = begin; off < commands.size();) {
+			const auto header = commands[off];
+			if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
+				off += 1;
+				continue;
+			}
+			const auto len = Pm4::PacketSizeDw(header);
+			if (off + len > commands.size()) {
+				return;
+			}
+			const auto* payload = commands.data() + off + 1;
+			const auto opcode   = (header >> 8u) & 0xffu;
+			if ((header & 1u) == 0u) {
+				if (opcode == Pm4::IT_SET_BASE && len == 4u) {
+					const auto base_index  = payload[0] & 0xfu;
+					const auto shader_type = (header >> 1u) & 0x3u;
+					const auto base_addr   = (payload[1] & ~0x7ull) |
+					                         (static_cast<uint64_t>(payload[2] & 0xffffu) << 32u);
+					if (base_index == 1u && shader_type <= 1u) {
+						if (shader_type == 0u) {
+							cp.SetDrawIndirectArgsBaseAddress(base_addr);
+						} else {
+							cp.SetDispatchIndirectArgsBaseAddress(base_addr);
+						}
+					}
+				} else if (opcode == Pm4::IT_INDEX_BASE && len == 3u) {
+					cp.SetIndexBaseAddress(payload[0] |
+					                        (static_cast<uint64_t>(payload[1]) << 32u));
+				}
+			}
+			off += len;
 		}
+	};
+	const auto& stack = front.execution.m_buffer_stack;
+	for (size_t i = 0; i < stack.size(); i++) {
+		apply(stack[i].commands, i + 1 == stack.size() ? stack[i].offset_dw : 0);
 	}
 }
 
@@ -551,6 +1667,8 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
+	execution.m_rewind_wait   = false;
+	execution.m_suspend_reason = Pm4SuspendReason::None;
 
 	struct ExecutionScope {
 		explicit ExecutionScope(Pm4Execution& execution) { g_current_execution = &execution; }
@@ -711,6 +1829,16 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						if (g_current_execution != nullptr) {
+							g_current_execution->m_suspend_reason =
+							    Pm4SuspendReason::Predication;
+						}
+						if (Pm4SuspendTraceEnabled()) {
+							LOGF("\tFLIPT pm4 suspend: SET_PREDICATION addr=0x%016" PRIx64
+							     " db=%u begin=0x%016" PRIx64 " end=0x%016" PRIx64 "\n",
+							     reinterpret_cast<uint64_t>(address), db,
+							     static_cast<uint64_t>(begin), static_cast<uint64_t>(end));
+						}
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -789,8 +1917,8 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 
 // Writes the GS user-data slots the packet patches; false when the shaders cannot read the
 // offsets from GPU records: a first-index or subdraw-index destination, or another stage's
-// user data.
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
+// user data. Also used by the prefetch scan, so both paths agree.
+bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
 	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
 		return false;
 	}
@@ -927,14 +2055,23 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		     "\t interrupt_context  = 0x%08" PRIx32 "\n",
 		     data_sel, interrupt_selector, reinterpret_cast<uint64_t>(address), data,
 		     interrupt_context_id);
+	} else if (Pm4SuspendTraceEnabled()) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 200000) {
+			LOGF("\tFLIPT release_mem: addr=0x%016" PRIx64 " data=0x%016" PRIx64
+			     " data_sel=%u int_sel=%u ctx=%u async=%d\n",
+			     reinterpret_cast<uint64_t>(address), data, data_sel, interrupt_selector,
+			     interrupt_context_id, static_cast<int>(IsAsyncComputeQueue()));
+		}
 	}
 
 	// QueuedInterrupt: kNone, kOnly, kAfterWriteConfirm, kDataAfterWriteConfirm, kSendIntCtx.
 	EXIT_NOT_IMPLEMENTED(interrupt_selector > 4);
 	const bool interrupt = (interrupt_selector != 0 && interrupt_selector != 3);
-	// kSendIntCtx has no label, and kOnly writes none on graphics queues.
-	if (address == nullptr || interrupt_selector == 4 ||
-	    (interrupt_selector == 1 && !IsAsyncComputeQueue())) {
+	// kSendIntCtx has no label. GTA6: a graphics kOnly release still writes its
+	// completion label (a cross-pipe frame counter one increment ahead of the waiters),
+	// so the packet's data_sel is honored; dropping it deadlocks the frame batch.
+	if (address == nullptr || interrupt_selector == 4) {
 		data_sel = 0;
 	}
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.

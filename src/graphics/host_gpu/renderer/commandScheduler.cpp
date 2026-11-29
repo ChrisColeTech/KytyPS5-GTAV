@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gpuWorkTrace.h"
 
 #include <algorithm>
 #include <optional>
@@ -313,6 +314,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
+		GpuWorkTrace::Add(static_cast<uint32_t>(GpuWorkTrace::Kind::Submission), 0, 0, tick);
 		submit.AddSignal(m_master.Handle(), tick);
 
 		vk::TimelineSemaphoreSubmitInfo timeline_info {};
@@ -336,6 +338,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
+		std::printf("--- vkQueueSubmit failed: result=%s tick=%" PRIu64 " ---\n%s",
+		            vk::to_string(result).c_str(), tick,
+		            GpuWorkTrace::DumpSubmission(tick).c_str());
+		std::fflush(stdout);
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 

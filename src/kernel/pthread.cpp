@@ -24,6 +24,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -401,6 +402,12 @@ struct PthreadPrivate {
 	uint64_t              cond_sequence = 0;
 	std::condition_variable cond_cv;
 	std::atomic<uint64_t> pending_signal_mask {0};
+	PthreadCondPrivate*    waiting_cond = nullptr;
+	// Event-flag wait annotation for the crash thread dump.
+	const void*            waiting_ef     = nullptr;
+	std::string            waiting_ef_key;
+	uint64_t               waiting_ef_bits = 0;
+	uint32_t               waiting_ef_mode = 0;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	uintptr_t guest_host_gs8;
 	uintptr_t guest_host_gs10;
@@ -458,11 +465,53 @@ struct PthreadCondPrivate {
 	std::vector<Pthread>    waiters;
 };
 
+// Recent condvar activity, for crash diagnostics: which named condvars were
+// waited on and which were ever signaled.
+static Common::Mutex                           g_cond_diag_mutex;
+static std::unordered_map<std::string, uint64_t> g_cond_waits;
+static std::unordered_map<std::string, uint64_t> g_cond_signals;
+
+static std::string CondDiagKey(const PthreadCondPrivate* cond) {
+	if (cond == nullptr) {
+		return "<null>";
+	}
+	if (!cond->name.empty()) {
+		return cond->name;
+	}
+	return fmt::format("<unnamed @0x{:x}>", reinterpret_cast<uintptr_t>(cond));
+}
+
+static void RecordCondWaitDiag(const PthreadCondPrivate* cond) {
+	Common::LockGuard lock(g_cond_diag_mutex);
+	++g_cond_waits[CondDiagKey(cond)];
+}
+
+static void RecordCondSignalDiag(const PthreadCondPrivate* cond, bool broadcast, int notified) {
+	Common::LockGuard lock(g_cond_diag_mutex);
+	auto& count = g_cond_signals[CondDiagKey(cond)];
+	count        = count + 1 + (broadcast ? 0 : 0);
+	(void)notified;
+}
+
+void PthreadDumpCondDiag(std::vector<CondDiagInfo>& out) {
+	Common::LockGuard lock(g_cond_diag_mutex);
+	for (const auto& [name, waits]: g_cond_waits) {
+		CondDiagInfo info;
+		info.name    = name;
+		info.waits   = waits;
+		const auto   it = g_cond_signals.find(name);
+		info.signals = it == g_cond_signals.end() ? 0 : it->second;
+		out.push_back(info);
+	}
+}
+
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	EXIT_IF(cond == nullptr);
 	EXIT_IF(thread == nullptr);
 
 	cond->waiters.push_back(thread);
+	thread->waiting_cond = cond;
+	RecordCondWaitDiag(cond);
 }
 
 static void CondRemoveWaiter(PthreadCondPrivate* cond, Pthread thread) {
@@ -470,6 +519,9 @@ static void CondRemoveWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	EXIT_IF(thread == nullptr);
 
 	std::erase(cond->waiters, thread);
+	if (thread->waiting_cond == cond) {
+		thread->waiting_cond = nullptr;
+	}
 }
 
 static void CondWakeWaiter(PthreadCondPrivate* cond, Pthread thread) {
@@ -567,6 +619,8 @@ public:
 	void    Retire(Pthread thread);
 
 	void FreeDetachedThreads();
+
+	void SnapshotDiag(std::vector<PthreadDiagInfo>& out);
 
 private:
 	std::vector<Pthread> m_threads;
@@ -1520,6 +1574,65 @@ void PthreadPool::FreeDetachedThreads() {
 			PthreadJoin(p, nullptr);
 		}
 	}
+}
+
+void PthreadPool::SnapshotDiag(std::vector<PthreadDiagInfo>& out) {
+	Common::LockGuard lock(m_mutex);
+
+	for (auto* p: m_threads) {
+		if (p == nullptr || p->state == PthreadState::Retired) {
+			continue;
+		}
+		PthreadDiagInfo info;
+		info.unique_id    = p->unique_id;
+		info.name         = p->name;
+		info.os_thread_id = p->host_thread_id;
+		info.entry        = reinterpret_cast<uint64_t>(p->entry);
+		info.stack_addr   = p->attr != nullptr ? reinterpret_cast<uint64_t>(p->attr->stack_addr) : 0;
+		info.waiting_cond = p->waiting_cond != nullptr ? CondDiagKey(p->waiting_cond) : "";
+		if (p->waiting_ef != nullptr && !p->waiting_ef_key.empty()) {
+			info.waiting_ef = fmt::format("{} bits=0x{:016x} mode=0x{:x}", p->waiting_ef_key,
+			                              p->waiting_ef_bits, p->waiting_ef_mode);
+		}
+		out.push_back(info);
+	}
+}
+
+void PthreadSetWaitingEventFlag(const void* ef, std::string key, uint64_t bits, uint32_t mode) {
+	if (g_pthread_self == nullptr) {
+		return;
+	}
+	g_pthread_self->waiting_ef      = ef;
+	g_pthread_self->waiting_ef_key = std::move(key);
+	g_pthread_self->waiting_ef_bits = bits;
+	g_pthread_self->waiting_ef_mode = mode;
+}
+
+void PthreadClearWaitingEventFlag(const void* ef) {
+	if (g_pthread_self == nullptr) {
+		return;
+	}
+	if (g_pthread_self->waiting_ef == ef) {
+		g_pthread_self->waiting_ef      = nullptr;
+		g_pthread_self->waiting_ef_key.clear();
+		g_pthread_self->waiting_ef_bits = 0;
+		g_pthread_self->waiting_ef_mode = 0;
+	}
+}
+
+int PthreadGetCurrentUniqueId() {
+	return g_pthread_self != nullptr ? g_pthread_self->unique_id : 0;
+}
+
+void PthreadSnapshotDiagnostics(std::vector<PthreadDiagInfo>& out) {
+	if (g_pthread_context == nullptr) {
+		return;
+	}
+	auto* pool = g_pthread_context->GetPthreadPool();
+	if (pool == nullptr) {
+		return;
+	}
+	pool->SnapshotDiag(out);
 }
 
 static void DestructPthreadSpecific() {
@@ -2702,6 +2815,10 @@ int KYTY_SYSV_ABI PthreadCondBroadcast(PthreadCond* cond) {
 	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
 
 	std::lock_guard lock((*cond)->m);
+	LOGF("\tcond broadcast: cond=0x%016" PRIx64 ", waiters=%zu, caller=0x%016" PRIx64 "\n",
+	     reinterpret_cast<uint64_t>(*cond), (*cond)->waiters.size(),
+	     reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	RecordCondSignalDiag(*cond, true, static_cast<int>((*cond)->waiters.size()));
 	for (auto* thread: (*cond)->waiters) {
 		thread->cond_sequence++;
 		thread->cond_cv.notify_one();
@@ -2755,11 +2872,9 @@ static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, 
 
 	int result = 0;
 
-	if (name != nullptr && name[0] != '\0') {
-		LOGF("\tcond init: %s, cond=0x%016" PRIx64 ", caller=0x%016" PRIx64 ", %d\n",
-		     new_cond->name.c_str(), reinterpret_cast<uint64_t>(cond),
-		     reinterpret_cast<uint64_t>(__builtin_return_address(0)), result);
-	}
+	LOGF("\tcond init: %s, cond=0x%016" PRIx64 ", caller=0x%016" PRIx64 ", %d\n",
+	     new_cond->name.c_str(), reinterpret_cast<uint64_t>(cond),
+	     reinterpret_cast<uint64_t>(__builtin_return_address(0)), result);
 
 	std::atomic_ref<PthreadCondPrivate*>(*cond).store(new_cond, std::memory_order_release);
 
@@ -2792,6 +2907,10 @@ int KYTY_SYSV_ABI PthreadCondSignal(PthreadCond* cond) {
 	EXIT_NOT_IMPLEMENTED(*cond == nullptr);
 
 	std::lock_guard lock((*cond)->m);
+	LOGF("\tcond signal: cond=0x%016" PRIx64 ", waiters=%zu, caller=0x%016" PRIx64 "\n",
+	     reinterpret_cast<uint64_t>(*cond), (*cond)->waiters.size(),
+	     reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	RecordCondSignalDiag(*cond, false, static_cast<int>((*cond)->waiters.size()));
 	CondWakeWaiter(*cond, nullptr);
 	return OK;
 }

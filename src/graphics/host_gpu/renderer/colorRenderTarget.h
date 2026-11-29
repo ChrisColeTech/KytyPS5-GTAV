@@ -11,6 +11,12 @@
 
 namespace Libs::Graphics {
 
+struct GraphicContext;
+
+namespace HW {
+class Context;
+}
+
 struct RenderColorInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
 	TextureCache::ImageDesc         desc;
@@ -25,6 +31,12 @@ struct RenderColorInfo {
 		        std::max(desc.info.extent.height >> guest_mip_level, 1u)};
 	}
 };
+
+// Enqueue-time speculation: the formats, sample counts and export mappings of the color
+// attachments these registers select, without resolving their images. Returns the count.
+// Never fails a draw; a state the recording path would reject simply speculates nothing.
+uint32_t SynthesizeColorTargets(const GraphicContext& graphics, const HW::Context& registers,
+                                uint32_t mrt_mask, RenderColorInfo* colors);
 
 } // namespace Libs::Graphics
 

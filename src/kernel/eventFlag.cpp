@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fmt/format.h>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::LibKernel::EventFlag {
@@ -26,6 +28,9 @@ public:
 	~KernelEventFlagPrivate();
 
 	KYTY_CLASS_NO_COPY(KernelEventFlagPrivate);
+
+	[[nodiscard]] const std::string& GetName() const { return m_name; }
+	void                             SetName(std::string name) { m_name = std::move(name); }
 
 	int  Wait(uint64_t bits, uint32_t mode, uint64_t* result, KernelUseconds* timeout);
 	int  Poll(uint64_t bits, uint32_t mode, uint64_t* result);
@@ -59,10 +64,94 @@ private:
 	std::vector<Waiter*> m_queue;
 	uint32_t             m_attr;
 	uint64_t             m_bits;
+	std::string          m_name;
 	// Queued and released threads that have not returned yet.
 	int  m_waiters = 0;
 	bool m_deleted = false;
 };
+
+// Crash diagnostics: per-flag wait/signal activity, mirroring the condvar
+// diagnostics in pthread.cpp. A flag with blocked waiters whose last signal
+// long predates the crash is the stalled one.
+struct EventFlagActivity {
+	std::string key;
+	uint64_t    waits          = 0;
+	uint64_t    signals        = 0;
+	uint64_t    last_wait_ns   = 0;
+	uint64_t    last_signal_ns = 0;
+	uint64_t    last_wait_caller   = 0;
+	uint64_t    last_signal_caller = 0;
+	int         last_wait_tid   = 0;
+	int         last_signal_tid = 0;
+};
+static Common::Mutex                                g_ef_diag_mutex;
+static std::unordered_map<const void*, EventFlagActivity> g_ef_diag;
+
+static std::string EventFlagDiagKey(const KernelEventFlagPrivate* ef) {
+	if (ef == nullptr) {
+		return "<null>";
+	}
+	if (!ef->GetName().empty()) {
+		return fmt::format("{}@0x{:x}", ef->GetName(), reinterpret_cast<uintptr_t>(ef));
+	}
+	return fmt::format("<unnamed @0x{:x}>", reinterpret_cast<uintptr_t>(ef));
+}
+
+static void RecordEventFlagWait(const KernelEventFlagPrivate* ef, uint64_t caller) {
+	if (ef == nullptr) {
+		return;
+	}
+	Common::LockGuard lock(g_ef_diag_mutex);
+	auto&             activity = g_ef_diag[ef];
+	if (activity.key.empty()) {
+		activity.key = EventFlagDiagKey(ef);
+	}
+	activity.waits++;
+	activity.last_wait_ns     = Common::SteadyNs();
+	activity.last_wait_caller = caller;
+	activity.last_wait_tid   = LibKernel::PthreadGetCurrentUniqueId();
+}
+
+static void RecordEventFlagSignal(const KernelEventFlagPrivate* ef, uint64_t caller) {
+	if (ef == nullptr) {
+		return;
+	}
+	Common::LockGuard lock(g_ef_diag_mutex);
+	auto&             activity = g_ef_diag[ef];
+	if (activity.key.empty()) {
+		activity.key = EventFlagDiagKey(ef);
+	}
+	activity.signals++;
+	activity.last_signal_ns     = Common::SteadyNs();
+	activity.last_signal_caller = caller;
+	activity.last_signal_tid   = LibKernel::PthreadGetCurrentUniqueId();
+}
+
+void EventFlagDumpDiag(std::vector<EventFlagDiagInfo>& out) {
+	const uint64_t now = Common::SteadyNs();
+	Common::LockGuard lock(g_ef_diag_mutex);
+	out.reserve(g_ef_diag.size());
+	for (const auto& [ef, activity]: g_ef_diag) {
+		(void)ef;
+		EventFlagDiagInfo info;
+		info.key            = activity.key;
+		info.waits          = activity.waits;
+		info.signals        = activity.signals;
+		info.last_signal_ms = activity.last_signal_ns == 0
+		                         ? 0
+		                         : (now - activity.last_signal_ns) / 1000000;
+		info.last_wait_ms =
+			activity.last_wait_ns == 0 ? 0 : (now - activity.last_wait_ns) / 1000000;
+		info.last_wait_caller   = activity.last_wait_caller;
+		info.last_signal_caller = activity.last_signal_caller;
+		info.last_wait_tid      = activity.last_wait_tid;
+		info.last_signal_tid    = activity.last_signal_tid;
+		out.push_back(std::move(info));
+	}
+	std::sort(out.begin(), out.end(), [](const EventFlagDiagInfo& a, const EventFlagDiagInfo& b) {
+		return a.waits != b.waits ? a.waits > b.waits : a.signals > b.signals;
+	});
+}
 
 namespace {
 
@@ -221,6 +310,7 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 	}
 
 	*ef = new KernelEventFlagPrivate(attr, init_pattern);
+	(*ef)->SetName(name);
 
 	LOGF("\tEventFlag create: %s\n", name);
 
@@ -250,8 +340,11 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	RecordEventFlagWait(ef, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	LibKernel::PthreadSetWaitingEventFlag(ef, EventFlagDiagKey(ef), bit_pattern, wait_mode);
 	uint64_t  pattern = 0;
 	const int ret     = ef->Wait(bit_pattern, wait_mode, &pattern, timeout);
+	LibKernel::PthreadClearWaitingEventFlag(ef);
 	if (result_pat != nullptr) {
 		*result_pat = pattern;
 	}
@@ -269,6 +362,7 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	RecordEventFlagWait(ef, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	uint64_t  pattern = 0;
 	const int ret     = ef->Poll(bit_pattern, wait_mode, &pattern);
 	if (result_pat != nullptr) {
@@ -284,6 +378,7 @@ int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	RecordEventFlagSignal(ef, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	ef->Set(bit_pattern);
 
 	return OK;
@@ -296,6 +391,7 @@ int KYTY_SYSV_ABI KernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern)
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	RecordEventFlagSignal(ef, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	ef->Clear(bit_pattern);
 
 	return OK;
@@ -309,6 +405,7 @@ int KYTY_SYSV_ABI KernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	RecordEventFlagSignal(ef, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	const int waiters = ef->Cancel(set_pattern);
 	if (num_wait_threads != nullptr) {
 		*num_wait_threads = waiters;

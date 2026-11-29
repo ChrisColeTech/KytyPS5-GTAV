@@ -1,9 +1,11 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
 
@@ -55,7 +57,17 @@ void Translator::TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32
 			source = Format::ResolveFormattedSource(
 			    format, GetDstSel(resource.DstSelXYZW(), component));
 			if (source.kind == Format::FormattedSourceKind::Invalid) {
-				EXIT("invalid formatted vertex input %u at pc 0x%08x", attribute, inst.pc);
+				// A reserved selector decodes no channel: the fetched component may be
+				// masked, so zero it instead of aborting the whole shader.
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+					LOGF("Translator: zeroing invalid formatted vertex input %u component %u "
+					     "format=0x%08" PRIx32 " selector=%" PRIu32 " at pc 0x%08" PRIx32 "\n",
+					     attribute, component,
+					     static_cast<uint32_t>(resource.Format()),
+					     GetDstSel(resource.DstSelXYZW(), component), inst.pc);
+				}
+				source = {};
 			}
 		}
 		IR::Value value;

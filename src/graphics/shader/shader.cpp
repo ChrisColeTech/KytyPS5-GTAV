@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -607,13 +608,32 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	const auto& group = user_config.GetGeControl();
 	if (mesh.fast_launch) {
 		const auto& user_vgpr = user_config.GetGeUserVgprEn();
-		EXIT_NOT_IMPLEMENTED(data.type != Prospero::ShaderBinaryType::kGs ||
-		                     regs.gs_regs.rsrc1.gs_vgpr_component_count != 0u ||
-		                     regs.gs_regs.rsrc2.es_vgpr_component_count != 1u ||
-		                     user_config.GetPrimType() != Prospero::PrimitiveType::kPointList ||
-		                     group.primitive_group_size != 1u || group.vertex_group_size != 1u ||
-		                     user_vgpr.vgpr1 || user_vgpr.vgpr2 || user_vgpr.vgpr3 ||
-		                     mesh.max_vertices != sh.m_vgtGsMaxVertOut);
+		// Fast launch has one supported shape. Name the failing operand on stderr (unbuffered,
+		// unlike the log file) so the exact unsupported case survives the fatal exit.
+		const bool fast_launch_unsupported =
+		    data.type != Prospero::ShaderBinaryType::kGs ||
+		    regs.gs_regs.rsrc1.gs_vgpr_component_count != 0u ||
+		    regs.gs_regs.rsrc2.es_vgpr_component_count != 1u ||
+		    user_config.GetPrimType() != Prospero::PrimitiveType::kPointList ||
+		    group.primitive_group_size != 1u || group.vertex_group_size != 1u || user_vgpr.vgpr1 ||
+		    user_vgpr.vgpr2 || user_vgpr.vgpr3 ||
+		    mesh.max_vertices != sh.m_vgtGsMaxVertOut;
+		if (fast_launch_unsupported) {
+			std::fprintf(stderr,
+			             "GS fast-launch unsupported: type=%d gs_vgpr_comp=%u es_vgpr_comp=%u"
+			             " prim=%u prim_group=%u vtx_group=%u user_vgpr=%u/%u/%u"
+			             " max_vertices=%u vgt_max_out=%u\n",
+			             static_cast<int>(data.type), regs.gs_regs.rsrc1.gs_vgpr_component_count,
+			             regs.gs_regs.rsrc2.es_vgpr_component_count,
+			             static_cast<uint32_t>(user_config.GetPrimType()),
+			             group.primitive_group_size, group.vertex_group_size,
+			             static_cast<uint32_t>(user_vgpr.vgpr1),
+			             static_cast<uint32_t>(user_vgpr.vgpr2),
+			             static_cast<uint32_t>(user_vgpr.vgpr3), mesh.max_vertices,
+			             sh.m_vgtGsMaxVertOut);
+			std::fflush(stderr);
+		}
+		EXIT_NOT_IMPLEMENTED(fast_launch_unsupported);
 	} else if (merged) {
 		EXIT_NOT_IMPLEMENTED(regs.gs_regs.rsrc1.gs_vgpr_component_count != 3u ||
 		                     regs.gs_regs.rsrc2.es_vgpr_component_count != 3u);

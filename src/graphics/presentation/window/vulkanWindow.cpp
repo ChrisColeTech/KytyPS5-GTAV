@@ -25,8 +25,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -410,6 +412,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	graphics.device_fault_enabled      = add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
@@ -680,7 +683,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!graphics.shader_image_int64_atomics_enabled) {
 		create.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
 	}
-	if (!graphics.maintenance8_enabled) create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+	// The validation layer shipped with this SDK predates VK_KHR_maintenance8, so it treats
+	// the feature struct as unknown and aborts device creation. Diagnostics still need the
+	// layer, so under validation run without the extension's features.
+	if (!graphics.maintenance8_enabled || Config::VulkanValidationEnabled()) {
+		create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+		graphics.maintenance8_enabled = false;
+	}
 	if (graphics.device_clock_period_ps == 0u) {
 		create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
 	}
@@ -827,6 +836,21 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	}
 
 	if (error) {
+		// Diagnostic runs collect every report (GPU-assisted OOB, device fault) instead of
+		// stopping at the first benign dynamic-state VUID.
+		static const bool nonfatal = std::getenv("KYTY_VALIDATION_NONFATAL") != nullptr;
+		if (nonfatal) {
+			if (callback_data->pMessage != nullptr &&
+			    std::strstr(callback_data->pMessage, "VUID-vkCmdDraw-None-07845") != nullptr) {
+				return VK_FALSE;
+			}
+			static std::atomic<uint32_t> reported {0};
+			if (reported.fetch_add(1, std::memory_order_relaxed) < 400) {
+				LOGF_COLOR(severity_style, "[Vulkan][%s][%u]: %s\n", severity_str,
+				           static_cast<uint32_t>(message_types), callback_data->pMessage);
+			}
+			return VK_FALSE;
+		}
 		EXIT("[Vulkan][%s][%u]: %s\n", severity_str, static_cast<uint32_t>(message_types),
 		     callback_data->pMessage);
 	}

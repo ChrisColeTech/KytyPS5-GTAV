@@ -9,12 +9,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
 #include <unordered_set>
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -248,33 +251,50 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		value.dwords.fill(0u);
 		return true;
 	}
+	// A stride of one addresses single bytes through the record index, so the descriptor keeps
+	// the non-indexed byte-offset semantics: its bounds modes drop out-of-range accesses,
+	// which the per-candidate range checks reproduce. Any other stride needs mode 0's exact
+	// record bounds.
+	const bool byte_addressed = descriptor.Stride() == 1u;
+	if (!indexed && !resource.formatted && !descriptor.SwizzleEnabled() && !descriptor.AddTid() &&
+	    descriptor.OutOfBounds() == 0u) {
+		// A record array reached through byte offsets only: direct buffers treat it as the
+		// whole [base, base + stride * records) range, so express that as raw byte bounds.
+		const uint64_t bytes = descriptor.Stride() != 0u
+		                           ? uint64_t {descriptor.Stride()} * descriptor.NumRecords()
+		                           : uint64_t {descriptor.NumRecords()};
+		if (bytes > UINT32_MAX) {
+			return SpecializationFail("indirect buffer byte range exceeds 32 bits");
+		}
+		value.dwords[1] = (value.dwords[1] & ~(0x3fffu << 16u)) | (1u << 16u);
+		value.dwords[2] = static_cast<uint32_t>(bytes);
+		value.dwords[3] |= 3u << 28u;
+		if (!DecodeBufferDescriptor(value, descriptor)) return false;
+	}
+	// Byte addressing makes the record and byte bounds coincide, so bounds modes 0 and 3 both
+	// drop out-of-range accesses.
+	const bool byte_bounds = descriptor.OutOfBounds() == 0u || descriptor.OutOfBounds() == 3u;
 	if (descriptor.SwizzleEnabled() || descriptor.AddTid() ||
-	    descriptor.OutOfBounds() != (indexed ? 0u : 3u)) {
+	    (byte_addressed ? !byte_bounds
+	                    : descriptor.OutOfBounds() != (indexed ? 0u : 3u))) {
 		return SpecializationFail(fmt::format(
 		    "indirect buffers require exact linear index or byte bounds: "
 		    "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
-		    "indexed={} formatted={} read={} written={} max_extent={}",
+		    "indexed={} byte_addressed={} stride={} formatted={} read={} written={} max_extent={}",
 		    value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3],
 		    descriptor.SwizzleEnabled(), descriptor.AddTid(), descriptor.OutOfBounds(), indexed,
-		    resource.formatted, resource.read, resource.written, resource.max_byte_extent));
+		    byte_addressed, descriptor.Stride(), resource.formatted, resource.read, resource.written,
+		    resource.max_byte_extent));
 	}
 	if (resource.formatted) {
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
 			return SpecializationFail("indirect formatted buffers require a supported indexed format");
-		if (!formatted_read) {
-			const bool scalar = resource.max_byte_extent == 4u &&
-			    (descriptor.Format() == Prospero::BufferFormat::k32UInt ||
-			     descriptor.Format() == Prospero::BufferFormat::k8SInt);
-			const bool rgba16 = resource.max_byte_extent == 16u &&
-			    descriptor.Format() == Prospero::BufferFormat::k16_16_16_16Float;
-			// Constant channels do not address memory in a single-component store.
-			const auto swizzle = descriptor.DstSelXYZW();
-			const bool identity = rgba16 ? swizzle == DstSel(4, 5, 6, 7)
-			                             : (swizzle & ~DstSel(0, 1, 1, 1)) == DstSel(4);
-			if ((!scalar && !rgba16) || descriptor.Stride() != format.byte_size || !identity)
-				return SpecializationFail("indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
-		}
+		// Formatted stores transfer whole format elements from sequential registers and
+		// ignore DstSel (loads honor it): every format whose type decodes is stored
+		// exactly, whatever stride covers its records. The alignment checks below keep
+		// the layout. (The previous release only accepted tight UInt32, SInt8 and RGBA16
+		// records; GTA VI's tables also select UInt8, UInt16, RGBA32 and more.)
 		if (formatted_read &&
 		    (descriptor.Base48() == 0u || descriptor.Stride() == 0u || descriptor.NumRecords() == 0u)) {
 			// Every index is out of bounds. Preserve the format and swizzle constants.
@@ -283,12 +303,12 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 			return true;
 		}
 		const auto alignment = std::min(4u, format.byte_size);
-		if (descriptor.Stride() < format.byte_size ||
-		    (descriptor.Stride() & (alignment - 1u)) != 0u ||
+		if ((!byte_addressed && (descriptor.Stride() < format.byte_size ||
+		                         (descriptor.Stride() & (alignment - 1u)) != 0u)) ||
 		    (descriptor.Base48() & (alignment - 1u)) != 0u)
 			return SpecializationFail("indirect formatted buffers require aligned full-format records");
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
-	           (indexed && resource.max_byte_extent != 1u &&
+	           (indexed && !byte_addressed && resource.max_byte_extent != 1u &&
 	            (descriptor.Stride() < resource.max_byte_extent || (descriptor.Stride() & 3u) != 0u))) {
 		return SpecializationFail("indirect buffer stores require byte addressing or aligned records covering the write");
 	}
@@ -579,13 +599,14 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 }
 
 template <typename Specialization, typename Normalize>
-bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
-                                   uint32_t source_index,
-                                   uint32_t resource_index, uint32_t dword_count, uint32_t read_dwords,
-                                   const SrtRuntime& runtime, ResourceSnapshot& snapshot,
+bool MaterializeIndirectDescriptor(const ResourcePlan& program, uint32_t source_index,
+                                   uint32_t resource_index, uint32_t dword_count,
+                                   uint32_t read_dwords, const SrtRuntime& runtime,
+                                   ResourceSnapshot&             snapshot,
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
-                                   Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
+                                   Normalize&& normalize, bool* validate_buffer_keys = nullptr,
+                                   bool allow_scan_cache = false) {
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -649,7 +670,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if ((selector != nullptr && (byte_keys || !selector_keys->resolved) &&
 		     !WalkedDescriptor(program, selector->source, material_value)) ||
 		    !WalkedDescriptor(program, indirect.table_source, table_value)) {
-			return false;
+			return failed("table source walk");
 		}
 		if (table_value.dword_count == 2u) {
 			table_base = (static_cast<uint64_t>(table_value.dwords[1]) << 32u) | table_value.dwords[0];
@@ -662,13 +683,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			table_base = table.Base48();
 			table_size = table.GetSize();
 		} else {
-			return false;
+			return failed("table descriptor decode");
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
 		bool use_selector = selector != nullptr;
 		if (absolute_offsets && selector != nullptr) {
 			ShaderBufferResource material;
-			if (!DecodeBufferDescriptor(material_value, material)) return false;
+			if (!DecodeBufferDescriptor(material_value, material))
+				return failed("selector material descriptor decode");
 			use_selector = CanReadIndexedSelector(material, selector->offset);
 			if (use_selector && material.Format() != Prospero::BufferFormat::kInvalid &&
 			    material.NumRecords() != 0u && selector->offset < material.Stride()) {
@@ -705,7 +727,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			                                       : uint64_t {1} << 32u;
 			if (!indirect.key_count.IsEmpty()) {
 				uint32_t key_count = 0u;
-				if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
+				if (!EvaluateIndirectCount(program, indirect, runtime, key_count))
+					return failed("bounded table key count evaluation");
 				domain = std::min(domain, uint64_t {key_count});
 			}
 			if (indexed_pointer &&
@@ -725,12 +748,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
-			const bool too_many = count * child_count > MaxIndirectDescriptorProbes;
+			const uint64_t row_limit =
+			    indirect.table_scalar ? MaxIndirectScalarTableRows : MaxIndirectDescriptorProbes;
+			const bool too_many = count * child_count > row_limit;
 			// Keep a bounded buffer's complete GPU-selectable table whenever it fits.
 			use_selector = buffer_selector && too_many;
 			if (use_selector) *validate_buffer_keys = true;
 			else if (child_count == 0u || (!image_heap && too_many))
-				return failed("candidate count", fmt::format("rows={} limit={}", count, MaxIndirectDescriptorProbes));
+				return failed("candidate count", fmt::format("rows={} limit={}", count, row_limit));
 		}
 		if (byte_keys && !use_selector) {
 			descriptors[resource_index] = {.dword_count = dword_count};
@@ -756,9 +781,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						descriptors.push_back(kind);
 						specializations.push_back(root);
 					}
-					return true;
-				}
+				return true;
 			}
+		}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;
@@ -767,9 +792,64 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
 					return read_failed("image heap read", 0u, 0u, table_base, 0u, heap_words.size() * sizeof(uint32_t));
 			}
+			// Large flat tables are read once instead of one guest-memory call per row.
+			bool bulk_table = false;
+			if (!image_heap && pointer == nullptr && count > 16u && table_size >= 4u &&
+			    table_size <= (uint64_t {64} << 20u)) {
+				heap_words.resize(table_size / 4u);
+				bulk_table = ReadScalarTable(table_base, table_size, 0u, runtime, heap_words);
+			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
-			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
-			for (uint32_t word = 0; word < count; ++word) {
+			// The scan of an unchanged table gives the same candidates and mapping again: every
+			// input (the table geometry, the root descriptor and the bytes) is part of the key.
+			ScanCacheEntry  cache_key;
+			ScanCacheEntry* cache_slot = nullptr;
+			const bool      cache_eligible =
+			    allow_scan_cache && bulk_table && descriptors.size() == children_begin;
+			bool cache_hit = false;
+			if (cache_eligible) {
+				cache_key.source_index     = source_index;
+				cache_key.resource_index   = resource_index;
+				cache_key.table_base       = table_base;
+				cache_key.table_size       = table_size;
+				cache_key.first            = first;
+				cache_key.step             = step;
+				cache_key.count            = count;
+				cache_key.dword_count      = dword_count;
+				cache_key.read_dwords      = read_dwords;
+				cache_key.root             = descriptors[resource_index].dwords;
+				cache_key.root_dword_count = descriptors[resource_index].dword_count;
+				cache_key.content_hash =
+				    XXH3_64bits(heap_words.data(), heap_words.size() * sizeof(uint32_t));
+				for (auto& entry: program.scan_cache) {
+					if (entry.SameInputs(cache_key)) {
+						cache_slot = &entry;
+						cache_hit  = entry.content_hash == cache_key.content_hash;
+						break;
+					}
+				}
+			}
+			if (cache_hit) {
+				const auto& children = cache_slot->children;
+				for (size_t at = 0; at + ScanCacheEntry::ChildWords <= children.size();
+				     at += ScanCacheEntry::ChildWords) {
+					DescriptorValue child_value;
+					std::copy_n(children.begin() + static_cast<std::ptrdiff_t>(at),
+					            child_value.dwords.size(), child_value.dwords.begin());
+					child_value.dword_count = children[at + child_value.dwords.size()];
+					descriptors.push_back(child_value);
+					auto child          = root_resource;
+					child.indirect_root = resource_index;
+					specializations.push_back(child);
+				}
+				snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+				                              cache_slot->mapping.begin(),
+				                              cache_slot->mapping.end());
+			} else {
+				snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
+			}
+			const uint32_t scan_rows = cache_hit ? 0u : static_cast<uint32_t>(count);
+			for (uint32_t word = 0; word < scan_rows; ++word) {
 				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
 				uint64_t pointer_base = 0u;
 				if (pointer != nullptr) {
@@ -786,9 +866,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						        std::span(candidate.dwords).first(read_dwords)))
 							return read_failed("child descriptor read", word, child, pointer_base,
 							    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
+					} else if (bulk_table) {
+						// Same result as ReadTable: dwords past the table end stay zero.
+						const auto   table_word = table_offset / 4u;
+						const size_t available =
+						    table_word < heap_words.size() ? heap_words.size() - table_word : 0u;
+						std::copy_n(heap_words.begin() + table_word,
+						            std::min<size_t>(read_dwords, available),
+						            candidate.dwords.begin());
 					} else if (!image_heap) {
 						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
-						                     std::span(candidate.dwords).first(read_dwords))) return false;
+						                     std::span(candidate.dwords).first(read_dwords)))
+							return read_failed("candidate descriptor read", word, child, table_base,
+							    table_offset, descriptor_bytes);
 					} else {
 						const auto table_word = table_offset / 4u;
 						std::copy_n(heap_words.begin() + table_word,
@@ -804,6 +894,24 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					snapshot.flattened_srt.resize(mapping_offset + 2u + mapping_word, 0u);
 					snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
 				}
+			}
+			if (cache_eligible && !cache_hit) {
+				if (cache_slot == nullptr) {
+					if (program.scan_cache.size() >= ScanCacheEntry::MaxEntries)
+						program.scan_cache.clear();
+					cache_slot = &program.scan_cache.emplace_back();
+				}
+				cache_key.children.clear();
+				for (auto it = descriptors.begin() + static_cast<std::ptrdiff_t>(children_begin);
+				     it != descriptors.end(); ++it) {
+					cache_key.children.insert(cache_key.children.end(), it->dwords.begin(),
+					                          it->dwords.end());
+					cache_key.children.push_back(it->dword_count);
+				}
+				cache_key.mapping.assign(snapshot.flattened_srt.begin() +
+				                             static_cast<std::ptrdiff_t>(mapping_offset),
+				                         snapshot.flattened_srt.end());
+				*cache_slot = std::move(cache_key);
 			}
 
 			if (descriptors.size() == children_begin) {
@@ -821,15 +929,16 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if (selector == nullptr) {
 			uint32_t key_count = 0;
 			uint32_t first_key = 0;
-			if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
+			if (!EvaluateIndirectCount(program, indirect, runtime, key_count))
+				return failed("indirect count evaluation");
 			if (!indirect.selector_first.IsEmpty() && !WalkedValue(program, indirect.selector_first, first_key))
-				return false;
+				return failed("selector_first walk");
 			if (indirect.table_stride == 0u || key_count > MaxIndirectDescriptorProbes ||
 			    (indirect.selector_first.IsEmpty() && key_count != 0u &&
 			         uint64_t {indirect.table_offset} + indirect.table_immediate +
 			         uint64_t {key_count - 1u} * indirect.table_stride + descriptor_bytes >
 			             UINT32_MAX + 1ull)) {
-				return false;
+				return failed("indexed table geometry", fmt::format("key_count={}", key_count));
 			}
 			keys.resize(key_count);
 			std::iota(keys.begin(), keys.end(), first_key);
@@ -842,9 +951,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 			}
 		} else {
-			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
+			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u)
+				return failed("selector mask with descriptor table");
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys))
+					return failed("selector key resolution");
 				selector_keys->resolved = true;
 			}
 		}
@@ -884,7 +995,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
 			}
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
-			return false;
+			return failed("source descriptor walk", fmt::format("entry={}", entry));
 		}
 		if (!normalize(candidate))
 			return normalization_failed(table_offset, key, indirect.table_stride, "key");
@@ -995,9 +1106,31 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
 		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
-			return SpecializationFail(
-			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
-			                static_cast<uint32_t>(format)));
+			// A title may declare an 8/16-bit storage format but issue 32-bit atomics; the
+			// hardware addresses such an image as 32-bit words. Re-view the same byte range
+			// as R32_UINT (width in texels divided by four, height unchanged) so the atomics
+			// are real. A null descriptor's atomics are undefined and hung the device with a
+			// driver TDR; loads used to return zero and stores vanish, which also left a
+			// producer/consumer counter that this dispatch increments unchanged.
+			auto&          dwords          = snapshot.images[i].dwords;
+			const uint32_t width_minus_one = ((dwords[1] >> 30u) & 0x3u) |
+			                                 ((dwords[2] & 0xFFFu) << 2u);
+			const uint32_t words_minus_one =
+			    (width_minus_one + 1u) / 4u > 0u ? (width_minus_one + 1u) / 4u - 1u : 0u;
+			dwords[1] = (dwords[1] & ~(0x1ffu << 20u)) |
+			            (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 20u);
+			dwords[1] = (dwords[1] & ~(0x3u << 30u)) | ((words_minus_one & 0x3u) << 30u);
+			dwords[2] = (dwords[2] & ~0xFFFu) | ((words_minus_one >> 2u) & 0xFFFu);
+			image.dimension     = DescriptorDimension(snapshot.images[i], base.dimension);
+			image.numeric_class = Prospero::TextureNumericClass::Uint;
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::fprintf(stderr,
+				             "atomic image descriptor uses unsupported format %u; "
+				             "re-viewing as R32_UINT (%u words)\n",
+				             static_cast<uint32_t>(format), words_minus_one + 1u);
+			}
+			continue;
 		}
 		const bool storage      = base.resource_class == ImageResourceClass::Storage;
 		image.fmask             = Prospero::IsFmaskTextureFormat(format);
@@ -1710,12 +1843,12 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
 					if (!MaterializeIndirectDescriptor(
-					        program, base.source, i, 4u, 4u, observed, snapshot,
-					        snapshot.buffers, specialization.buffers,
+					        program, base.source, i, 4u, 4u, observed, snapshot, snapshot.buffers,
+					        specialization.buffers,
 					        [&](DescriptorValue& value) {
 						        return NormalizeIndirectBuffer(
 						            value, source->indirect_descriptor->indexed, base);
-					        }, &validate_buffer_keys))
+					        }, &validate_buffer_keys, true))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}
 			} else if (!evaluate(base.source, snapshot.buffers[i])) {
@@ -2187,11 +2320,13 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 
 // Binds every plan field: one added later fails to compile here until it is stored or derived.
 template <class S, class P> void IoPlan(S& io, P& plan) {
-	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
-	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
-	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
+	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info,
+	       descriptor_sources, selector_groups, control_flow, control_phis, srt_reads, source_reads,
+	       capture_specialization_reads, srt_plan_complete, resource_tracking_complete, info,
+	       uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys,
+	       scan_cache] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

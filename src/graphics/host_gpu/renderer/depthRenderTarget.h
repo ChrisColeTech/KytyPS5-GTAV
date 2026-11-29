@@ -11,6 +11,12 @@
 
 namespace Libs::Graphics {
 
+struct GraphicContext;
+
+namespace HW {
+class Context;
+}
+
 struct RenderDepthInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
 	TextureCache::ImageDesc     desc;
@@ -31,6 +37,12 @@ struct RenderDepthInfo {
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
 };
+
+// Enqueue-time speculation: the host format, aspects and sample count of the depth/stencil
+// attachment these registers select, without resolving its image. False when the draw has no
+// depth or stencil work. Never fails the callback: an unsupported state speculates nothing.
+bool SynthesizeDepthTarget(const GraphicContext& graphics, const HW::Context& registers,
+                           RenderDepthInfo& depth);
 
 inline vk::ImageAspectFlags DepthFeedbackAspects(vk::ImageAspectFlags draw_writes,
                                                  const ImageViewInfo& target,

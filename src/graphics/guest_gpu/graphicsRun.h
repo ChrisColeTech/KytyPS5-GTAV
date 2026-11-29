@@ -21,6 +21,10 @@ namespace Libs::Graphics {
 
 class RenderContext;
 
+// Suspends the PM4 ring executing on the calling thread (see graphicsRun.cpp); false
+// when no ring is executing there.
+bool SuspendCurrentPm4();
+
 class GuestGpu final {
 public:
 	explicit GuestGpu(RenderContext& renderer);
@@ -44,6 +48,14 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
+	// Stall-watchdog diagnostics: queue sizes and blocked fronts; empty when the lock is held.
+	[[nodiscard]] std::string StallQueuesString();
+	// Stall-watchdog diagnostics (KYTY_STALL_TOPOLOGY): each queued submission's
+	// suspension point (live packet, waited label, current value) and the label
+	// releases every queued submission carries, so a cross-pipe frame-batch
+	// deadlock names its cycle. Empty when the queue lock is held.
+	[[nodiscard]] std::string StallTopologyString();
+
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
 	static constexpr uint32_t QueuesPerComputePipe = 8;
@@ -56,16 +68,39 @@ private:
 	struct Submission {
 		SubmissionType            type     = SubmissionType::Commands;
 		uint32_t                  queue_id = 0;
+		// Unique per enqueue: the async wait budget is per submission, so a long frame
+		// that spends time executing does not count against it.
+		uint64_t                  sequence = 0;
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		// False while an out-of-order (head-of-line-unblocked) pick is in flight: a
+		// suspended pick requeues behind the still-blocked front, not before it.
+		bool                      rear_front      = true;
 		uint64_t                  flip_request_id = 0;
+		// KYTY_STALL_TOPOLOGY: FNV-1a of the submitted dwords at enqueue, so a stall
+		// dump can name a chain the guest rewrote (jump/rewind patches, a new frame)
+		// while the borrowed (live) span sat queued.
+		uint64_t                  hash_enqueue    = 0;
 	};
 
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);
+	// Speculative compile prefetch: a copy of each enqueued command span is walked on the
+	// GPU thread through a per-queue shadow processor, posting compile jobs for the
+	// dispatches it will reach. The ring itself is untouched; speculation is advisory.
+	struct PrefetchRequest {
+		uint32_t              queue_id = 0;
+		bool                  reset    = false;
+		std::vector<uint32_t> commands;
+	};
+	void RunPrefetch();
+	// Applies a blocked front's pending base assignments (index, indirect-arguments) to
+	// its queue's CP: an out-of-order pick behind that front needs the same bases it
+	// would see after the front completes. The assignments are idempotent.
+	static void       ApplyPendingBasePackets(CommandProcessor& cp, const Submission& front);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
 	RenderContext&                                 m_renderer;
@@ -74,8 +109,19 @@ private:
 	Common::CondVar                                m_work_available;
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
+	// Flip preparations are control-plane submissions that never suspend, so they must
+	// not wait behind a blocked (cross-pipe-waiting or compile-storming) gfx front:
+	// a starved flip makes the game's main thread exhaust its flip-event patience.
+	std::deque<Submission>                         m_flip_preps;
 	std::deque<Common::UniqueFunction<void>>       m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
+	// Filled at enqueue (guest threads) under m_queue_mutex, drained by RunPrefetch on the
+	// GPU thread. Spans are copied because the submitted ring memory is guest-owned and
+	// can be rewritten while the submission is queued.
+	std::deque<PrefetchRequest>                    m_prefetch_requests;
+	std::array<std::unique_ptr<CommandProcessor>, QueueCount> m_prefetch_cp;
+	// Request sizes/queue depth are bounded so speculation cannot grow without bound.
+	uint64_t                                       m_prefetch_pending_dw = 0;
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
 	bool                                           m_processing        = false;
@@ -89,6 +135,7 @@ private:
 
 	std::atomic_int m_done_num = 0;
 	std::jthread    m_thread;
+	std::jthread    m_watchdog;
 
 	friend class CommandProcessor;
 };

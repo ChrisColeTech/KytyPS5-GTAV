@@ -11,6 +11,7 @@
 #include "libs/libs.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +28,13 @@ constexpr uint16_t EV_ERROR   = 0x4000;
 static std::unordered_map<KernelEqueue, KernelEqueueRef> g_equeues;
 static Common::Mutex                                     g_equeues_mutex;
 static uint64_t                                          g_next_equeue = 1;
+
+// Presentation diagnostics, gated by KYTY_FLIP_TRACE (see videoOut.cpp): log
+// equeue waits that delivered events, next to the timeout messages.
+static bool EqueueTraceEnabled() {
+	static const bool enabled = std::getenv("KYTY_FLIP_TRACE") != nullptr;
+	return enabled;
+}
 
 class KernelEqueuePrivate {
 public:
@@ -422,6 +430,10 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	if (*out == 0) {
 		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
 		return KERNEL_ERROR_ETIMEDOUT;
+	}
+
+	if (EqueueTraceEnabled()) {
+		LOGF("\tEqueue wait ok: %s n=%d\n", owner->GetName().c_str(), *out);
 	}
 
 	return OK;

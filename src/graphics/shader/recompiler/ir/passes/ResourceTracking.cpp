@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include "common/assert.h"
@@ -650,8 +651,7 @@ private:
 		const auto message =
 		    fmt::format("shader resource tracking: hash=0x{:016x} stage={} pc=0x{:08x} {}",
 		                m_program.shader_hash, StageName(m_program.stage), pc, reason);
-		EXIT("%s", message.c_str());
-		std::abort();
+		throw std::runtime_error(message);
 	}
 
 	Value NativeDescriptorSource(Value value, uint32_t reg, uint32_t use_pc) const {
@@ -3679,8 +3679,16 @@ private:
 			indirect.signed_count = bound->GetOpcode() == ValueOpcode::SLessThan32;
 			return finish();
 		}
+		// A store-only buffer keeps its descriptor reads and stores through a runtime-decoded
+		// descriptor: materializing a table's complete candidate set would bind one storage
+		// buffer per distinct entry, which bounded tables with many distinct entries cannot
+		// afford (GTA VI's global buffer table holds tens of thousands). Loads with a bounded
+		// selector keep the materialized candidates.
+		const bool store_only = std::ranges::all_of(handle.Uses(), [&](const Use& use) {
+			return BufferAccessOf(use.user->GetOpcode()) == BufferAccess::Write;
+		});
 		DescriptorSource material_source;
-		if (table_source.dword_count == 4u && !plan.split_offsets &&
+		if (!store_only && table_source.dword_count == 4u && !plan.split_offsets &&
 		    plan.selection_anchor != nullptr && SetExactTableMaximum(key, indirect)) {
 			if (*indirect.table_maximum >= MaxIndirectDescriptorProbes)
 				MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Heap);
@@ -3735,6 +3743,13 @@ private:
 		}
 		if (table_source.dword_count != 4u || table_offset != 0u || table_immediate != 0u || indexed)
 			return false;
+		// A bounded table V# supplies every reachable descriptor without reading the GPU key,
+		// as for loads. Used when the key is not a bounded loop-selected material value.
+		const auto scalar_table = [&] {
+			if (plan.split_offsets) return false;
+			indirect.table_scalar = true;
+			return finish();
+		};
 		const auto* lane_read = key.Resolve().TryInstruction();
 		if (lane_read == nullptr || lane_read->GetOpcode() != ValueOpcode::ReadFirstLane)
 			return false;
@@ -3742,14 +3757,16 @@ private:
 		for (const auto& use: handle.Uses()) {
 			const auto* value = UniformizedMaterialValue(
 			    key, *use.user, use.user->Arg(use.user->NumArgs() - 1u));
-			if (value == nullptr || (selected != nullptr && selected != value)) return false;
+			if (value == nullptr || (selected != nullptr && selected != value))
+				return scalar_table();
 			selected = value;
 		}
 		DescriptorSource::IndirectDescriptor::SelectorRead selector;
 		const auto* read = IndexedMaterialRead(selected->Arg(1).Resolve().TryInstruction(),
 		                                       selected->Arg(0), selector);
 		if (read == nullptr || !MakeRuntimeTableSource(*read, material_source) ||
-		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect)) return false;
+		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect))
+			return scalar_table();
 		selector.source = InternSource(material_source);
 		indirect.selector = std::move(selector);
 		return finish();
@@ -4246,8 +4263,17 @@ private:
 			                [](Value word) { return word.Resolve().GetType() == Type::U32; })) {
 				return false;
 			}
+			if (expected == ValueOpcode::GetSamplerResource && m_sampler_fallback.has_value()) {
+				// Unknown sampler descriptor pattern: reuse the last successfully resolved
+				// sampler descriptor rather than aborting the whole compile.
+				source = InternSource(*m_sampler_fallback);
+				return true;
+			}
 			Fail(pc, fmt::format("{} dword {} is not a valid runtime value",
 			                     ValueOpcodeName(expected), bad_dword));
+		}
+		if (expected == ValueOpcode::GetSamplerResource) {
+			m_sampler_fallback = descriptor;
 		}
 		source = InternSource(descriptor);
 		return true;
@@ -4471,12 +4497,12 @@ private:
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
-				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
-				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op)) {
-					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
-					return;
-				}
+			if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
+			                                                       : ResourceKind::Buffer) &&
+			    (memory.SupportsIndirectBufferLoad(op) || memory.SupportsIndirectBufferStore(op))) {
+				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+				return;
+			}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
@@ -4602,6 +4628,7 @@ private:
 	std::vector<MemoryPatch>                   m_memory_patches;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
 	std::map<const Block*, DescriptorValues>   m_descriptor_values;
+	std::optional<DescriptorSource>           m_sampler_fallback;
 	mutable std::unordered_map<const Inst*, bool>   m_loop_proofs; // By loop-bound comparison.
 	ShaderWrites                               m_shader_writes = ShaderWrites::None;
 };

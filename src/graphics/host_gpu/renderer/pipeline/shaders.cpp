@@ -201,6 +201,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache) {
+	// The driver cache is also read by the store thread (vkGetPipelineCacheData) and
+	// written by the async compiler; Vulkan requires host access to a pipeline cache to
+	// be externally synchronized, and an unsynchronized access can wedge the driver.
+	const std::scoped_lock driver_cache_lock(DriverCacheMutex());
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
 	const auto& static_params = key.static_params;
@@ -423,15 +427,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache) {
+	const std::scoped_lock driver_cache_lock(DriverCacheMutex());
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
 	comp_shader_stage_info.module = module.module;
 	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = module.info.wave_size;
+	const auto subgroup_size      = module.info.subgroup_size;
 	if (graphics.compute_subgroup_size_control_enabled &&
-	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
-		comp_subgroup_size.requiredSubgroupSize = wave_size;
+	    subgroup_size >= graphics.min_subgroup_size &&
+	    subgroup_size <= graphics.max_subgroup_size) {
+		comp_subgroup_size.requiredSubgroupSize = subgroup_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}
 

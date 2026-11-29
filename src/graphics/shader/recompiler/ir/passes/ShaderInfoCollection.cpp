@@ -351,9 +351,11 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				for (const auto child: info.buffers[memory.resource].indirect_resources)
 					collect_element(child);
 				if ((info.buffers[memory.resource].packed_stride & (1u << 20u)) != 0u) {
-					if (program.stage != ShaderType::Compute) {
-						return Fail("buffer ADD_TID is only valid for compute shaders");
-					}
+					// GTA6 issues buffer accesses with ADD_TID_ENABLE from every stage,
+					// including vertex and tessellation. The hardware adds the wave lane to
+					// the index, which the emitter already models for every stage
+					// (spirvEmitterMemory BufferByteAddress). Refusing the stage turned a
+					// gameplay vertex/tess shader into a process-ending EXIT.
 					info.subgroup_local_invocation_id = true;
 				}
 			}

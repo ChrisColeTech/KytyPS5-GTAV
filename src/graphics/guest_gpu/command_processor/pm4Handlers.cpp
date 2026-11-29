@@ -12,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <limits>
 
 #define KYTY_HW_SH_PARSER_ARGS                                                                     \
 	[[maybe_unused]] CommandProcessor &cp, uint32_t cmd_id, [[maybe_unused]] uint32_t cmd_offset,  \
@@ -2444,5 +2445,180 @@ constinit const std::array<hw_reg_func_t, Pm4::SH_NUM> g_hw_sh_indirect_func =
     MakeShaderIndirectTable();
 constinit const std::array<hw_reg_func_t, Pm4::UC_NUM> g_hw_uc_indirect_func =
     MakeUconfigIndirectTable();
+
+// The recording path's dispatch input derivation, shared with the enqueue-time prefetch
+// scan. It must stay in lockstep with RenderExecutor::DispatchDirect/Indirect: the same
+// wave size, thread-dimension expansion and async-compute flag give the same ProgramKey
+// and pipeline inputs, so a prefetched compile is a cache hit when the ring arrives.
+void CommandProcessor::PrefetchDispatch(uint32_t thread_group_x, uint32_t thread_group_y,
+                                        uint32_t thread_group_z, uint32_t mode) {
+	const auto& cs_regs = m_sh_ctx.GetCs();
+	if (cs_regs.cs_regs.data_addr == 0) {
+		return;
+	}
+	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	ShaderComputeInputInfo input_info {};
+	input_info.async_compute = IsAsyncComputeQueue();
+	const bool use_thread_dimensions =
+	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	input_info.dispatch_thread_dimensions = use_thread_dimensions;
+	input_info.workgroup_counts[0]        = thread_group_x;
+	input_info.workgroup_counts[1]        = thread_group_y;
+	input_info.workgroup_counts[2]        = thread_group_z;
+	if (use_thread_dimensions) {
+		const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
+		                                cs_regs.cs_regs.num_thread_z};
+		for (uint32_t axis = 0; axis < 3u; ++axis) {
+			const auto size    = std::max(group_sizes[axis], 1u);
+			const auto threads = input_info.workgroup_counts[axis];
+			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
+		}
+	}
+	m_renderer.GetPipelineCache().PrefetchCompute(cs_regs, input_info);
+}
+
+// Walks a submitted (or chained) buffer and updates this shadow processor's register state
+// through the same register handlers execution uses, then speculates the dispatches it will
+// reach. Only state-setting packets are delegated; immedate side effects (releases, waits,
+// writes, flips, DMA, events) are skipped, as are branches whose predicate is unknown. A
+// desync or an indirect chain that leaves the submitted span aborts the sweep without
+// touching anything else, so an odd stream can never fault the guest path.
+void CommandProcessor::PrefetchScan(std::span<const uint32_t> commands, int depth) {
+	if (depth > 12 || commands.size() < 2) {
+		return;
+	}
+	const auto total = static_cast<uint32_t>(
+	    std::min<size_t>(commands.size(), std::numeric_limits<uint32_t>::max()));
+	for (uint32_t off = 0; off < total;) {
+		const auto raw_header = commands[off];
+		// Predicated packets are conditionally executed; the shadow cannot know, so skip
+		// them rather than apply state the real ring may not.
+		if ((raw_header & 1u) != 0) {
+			const auto size = Pm4::PacketSizeDw(raw_header & ~1u);
+			if (size == 0 || off + size > total) {
+				return;
+			}
+			off += size;
+			continue;
+		}
+		const auto header = raw_header;
+		if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
+			off++;
+			continue;
+		}
+		const auto len = Pm4::PacketSizeDw(header);
+		if (len == 0 || off + len > total) {
+			return;
+		}
+		const auto opcode  = (header >> 8u) & 0xffu;
+		const auto* buffer = commands.data() + off + 1;
+		const auto  remaining = total - off;
+		switch (opcode) {
+			case Pm4::IT_DISPATCH_DIRECT:
+				if (len == 5u) {
+					PrefetchDispatch(buffer[0], buffer[1], buffer[2], buffer[3]);
+				}
+				off += len;
+				continue;
+			case Pm4::IT_DISPATCH_INDIRECT: {
+				// The direct packet carries the shader's groups; an indirect dispatch's
+				// record may not be written yet at enqueue time, so it is only state-walked.
+				off += len;
+				continue;
+			}
+			case Pm4::IT_DRAW_INDEX_2:
+			case Pm4::IT_DRAW_INDEX_OFFSET_2:
+			case Pm4::IT_DRAW_INDEX_MULTI_INST:
+			case Pm4::IT_DRAW_INDEX_AUTO:
+				// Direct draws carry no GPU-patched user data, so their DrawRenderState is
+				// the default the executing entry points build.
+				m_renderer.GetPipelineCache().PrefetchGraphics(m_ctx, m_ucfg, m_sh_ctx,
+				                                               ShaderIndirectOffsets {}, false);
+				off += len;
+				continue;
+			case Pm4::IT_DRAW_INDIRECT:
+			case Pm4::IT_DRAW_INDEX_INDIRECT: {
+				// The packet names the GS user-data slots the record patches. When it names
+				// none, execution reads the records on the CPU and draws with default state.
+				if (len >= 5u) {
+					const bool indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT;
+					const IndirectDrawRegisters registers {
+					    buffer[1] & 0xffffu, buffer[2] & 0xffffu,
+					    indexed && (buffer[2] & (1u << 28u)) != 0 ? buffer[1] >> 16u : Pm4::SH_NOP,
+					    Pm4::SH_NOP};
+					ShaderIndirectOffsets offsets {};
+					const bool gpu_records = IndirectDrawOffsets(registers, offsets);
+					m_renderer.GetPipelineCache().PrefetchGraphics(
+					    m_ctx, m_ucfg, m_sh_ctx,
+					    gpu_records ? offsets : ShaderIndirectOffsets {}, gpu_records);
+				}
+				off += len;
+				continue;
+			}
+			case Pm4::IT_DRAW_INDIRECT_MULTI:
+			case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: {
+				if (len >= 10u) {
+					const bool indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
+					const IndirectDrawRegisters registers {
+					    buffer[1] & 0xffffu, buffer[2] & 0xffffu,
+					    indexed && (buffer[3] & (1u << 28u)) != 0 ? buffer[1] >> 16u : Pm4::SH_NOP,
+					    (buffer[3] >> 31u) != 0 ? buffer[3] & 0xffffu : Pm4::SH_NOP};
+					ShaderIndirectOffsets offsets {};
+					const bool gpu_records = IndirectDrawOffsets(registers, offsets);
+					m_renderer.GetPipelineCache().PrefetchGraphics(
+					    m_ctx, m_ucfg, m_sh_ctx,
+					    gpu_records ? offsets : ShaderIndirectOffsets {}, gpu_records);
+				}
+				off += len;
+				continue;
+			}
+			case Pm4::IT_INDIRECT_BUFFER: {
+				// Chains always execute; a 14-dword indirect buffer is a branch, and the
+				// predicate is only known at execution.
+				if (len == 4u) {
+					const auto* chain = reinterpret_cast<const uint32_t*>(
+					    (buffer[0] & ~0x3u) | (static_cast<uint64_t>(buffer[1]) << 32u));
+					const auto chain_dw = buffer[2] & 0xfffffu;
+					if (chain != nullptr && chain_dw != 0) {
+						PrefetchScan({chain, chain_dw}, depth + 1);
+					}
+				}
+				off += len;
+				continue;
+			}
+			default: break;
+		}
+		bool delegate = false;
+		switch (opcode) {
+			case Pm4::IT_PFP_SYNC_ME:
+			case Pm4::IT_SET_BASE:
+			case Pm4::IT_CLEAR_STATE:
+			case Pm4::IT_INDEX_BASE:
+			case Pm4::IT_INDEX_BUFFER_SIZE:
+			case Pm4::IT_INDEX_TYPE:
+			case Pm4::IT_NUM_INSTANCES:
+			case Pm4::IT_SET_CONTEXT_REG:
+			case Pm4::IT_SET_SH_REG:
+			case Pm4::IT_SET_UCONFIG_REG:
+			case Pm4::IT_SET_UCONFIG_REG_INDEX:
+			case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+			case Pm4::IT_SET_SH_REG_INDIRECT:
+			case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
+			case Pm4::R_CONTEXT_STATE:
+				delegate = g_cp_op_func[opcode] != nullptr;
+				break;
+			default: break;
+		}
+		if (!delegate) {
+			off += len;
+			continue;
+		}
+		const auto consumed = g_cp_op_func[opcode](*this, header, buffer, remaining, total) + 1;
+		if (consumed == 0 || consumed > remaining) {
+			return;
+		}
+		off += consumed;
+	}
+}
 
 } // namespace Libs::Graphics

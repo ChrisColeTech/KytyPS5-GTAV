@@ -756,6 +756,22 @@ void WindowContext::Run() {
 	loop.event     = {};
 	loop.need_exit = false;
 
+	// GTA6 Test 01: unattended bring-up -- press Cross (keyboard J) shortly after
+	// boot so automated runs do not sit on the game's boot screen. The delay is
+	// KYTY_AUTO_CROSS_MS milliseconds; KYTY_AUTO_CROSS_REPEAT presses go out,
+	// five seconds apart.
+	uint32_t auto_cross_ms     = 0;
+	uint32_t auto_cross_repeat = 1;
+	if (const char* env = std::getenv("KYTY_AUTO_CROSS_MS"); env != nullptr) {
+		auto_cross_ms = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+	}
+	if (const char* env = std::getenv("KYTY_AUTO_CROSS_REPEAT"); env != nullptr) {
+		auto_cross_repeat = std::max(1u, static_cast<uint32_t>(std::strtoul(env, nullptr, 10)));
+	}
+	const auto auto_cross_at = SDL_GetTicks() + auto_cross_ms;
+	uint32_t auto_cross_sent = 0;
+	bool     auto_cross_down = false;
+
 	constexpr uint64_t title_interval_ms = 1000;
 	auto               title_time        = SDL_GetTicks();
 	auto               title_frames      = loop.presented_frames.load(std::memory_order_relaxed);
@@ -772,6 +788,20 @@ void WindowContext::Run() {
 			}
 			title_time   = now;
 			title_frames = frames;
+		}
+		if (auto_cross_ms != 0 && auto_cross_sent < auto_cross_repeat) {
+			if (!auto_cross_down && static_cast<uint32_t>(now) >= auto_cross_at + auto_cross_sent * 5000) {
+				HostInputKey(SDLK_J, true);
+				auto_cross_down = true;
+				LOGF("GTA6 Test 01: auto Cross press #%u (KYTY_AUTO_CROSS_MS=%u)\n",
+				     auto_cross_sent + 1, auto_cross_ms);
+			} else if (auto_cross_down &&
+			           static_cast<uint32_t>(now) >=
+			               auto_cross_at + auto_cross_sent * 5000 + 120) {
+				HostInputKey(SDLK_J, false);
+				auto_cross_down = false;
+				++auto_cross_sent;
+			}
 		}
 		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {

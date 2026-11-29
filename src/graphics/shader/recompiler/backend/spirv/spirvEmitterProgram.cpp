@@ -677,6 +677,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
+	DefineIndirectBufferStores(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
 	if (program.info.uses_swizzle) {

@@ -28,6 +28,8 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Finite descriptor domains also bound the arithmetic used to prove their indices.
 constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
+// A bounded table V# is scanned row by row on the host; only distinct descriptors become resources.
+constexpr uint32_t MaxIndirectScalarTableRows = 262144u;
 
 enum class ResourceKind {
 	None,
@@ -90,6 +92,20 @@ struct MemoryInfo {
 		return data_bits == 32u && ((!formatted && opcode == ValueOpcode::ReadConstBuffer) ||
 		       opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
 		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
+	}
+
+	// Formatted stores whose whole format transfers from sequential 32-bit registers can keep
+	// their descriptor reads in the shader and store through a runtime-decoded descriptor,
+	// like the loads above. Raw 8/16-bit stores keep the materialized-candidate paths.
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		if (data_bits != 32u || typed || !formatted) return false;
+		switch (opcode) {
+			case ValueOpcode::StoreBufferU32: return component_count == 1u;
+			case ValueOpcode::StoreBufferU32x2: return component_count == 2u;
+			case ValueOpcode::StoreBufferU32x3: return component_count == 3u;
+			case ValueOpcode::StoreBufferU32x4: return component_count == 4u;
+			default: return false;
+		}
 	}
 
 	bool operator==(const MemoryInfo& other) const = default;
@@ -345,9 +361,11 @@ inline constexpr uint32_t FirstComparisonImageBinding = 22u;
 inline constexpr uint32_t FirstStorageImageBinding    = 29u;
 inline constexpr uint32_t ImageBindingCount           = 50u;
 // Resident image heaps share one sampled-image array at binding 0 of this set. A heap slot
-// word is kind << ImageHeapKindShift | element; element 0 is the null descriptor.
+// word is kind << ImageHeapKindShift | element; element 0 is the null descriptor. Elements
+// thus run to 1 << ImageHeapKindShift, so a resident-table churn of a full 4 MiB descriptor
+// table (131072 probes) fits with headroom; the bindless array is the limit, not the encoding.
 inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
+inline constexpr uint32_t ImageHeapCapacity           = 262144u;
 inline constexpr uint32_t ImageHeapKindShift          = 20u;
 
 enum class DescriptorBindingKind : uint32_t {
@@ -686,6 +704,7 @@ struct CompiledShaderInfo {
 	ShaderType stage              = ShaderType::Unknown;
 	uint64_t   shader_hash        = 0;
 	uint32_t   wave_size          = 64;
+	uint32_t   subgroup_size      = 64;
 	uint32_t   user_data_base     = 0;
 	uint32_t   param_export_mask  = 0;
 	bool       has_address_writes = false;
@@ -702,6 +721,36 @@ struct UniformFillPlan {
 
 // Resource analysis retained by the shader cache. It owns immutable descriptor/SRT,
 // condition and fill values without translated blocks, plus reusable evaluation scratch.
+// One scanned descriptor table: the inputs that determine the scan, and what it produced.
+struct ScanCacheEntry {
+	static constexpr size_t ChildWords = 9u; // Eight descriptor DWORDs and their count.
+	static constexpr size_t MaxEntries = 64u;
+
+	uint32_t                source_index     = 0;
+	uint32_t                resource_index   = 0;
+	uint64_t                table_base       = 0;
+	uint64_t                table_size       = 0;
+	uint64_t                first            = 0;
+	uint64_t                step             = 0;
+	uint64_t                count            = 0;
+	uint32_t                dword_count      = 0;
+	uint32_t                read_dwords      = 0;
+	std::array<uint32_t, 8> root             = {};
+	uint32_t                root_dword_count = 0;
+	uint64_t                content_hash     = 0;
+	std::vector<uint32_t>   children;
+	std::vector<uint32_t>   mapping;
+
+	// Everything except the table bytes; a match with other bytes is a stale entry to replace.
+	[[nodiscard]] bool SameInputs(const ScanCacheEntry& other) const {
+		return source_index == other.source_index && resource_index == other.resource_index &&
+		       table_base == other.table_base && table_size == other.table_size &&
+		       first == other.first && step == other.step && count == other.count &&
+		       dword_count == other.dword_count && read_dwords == other.read_dwords &&
+		       root == other.root && root_dword_count == other.root_dword_count;
+	}
+};
+
 struct ResourcePlan {
 	struct SelectorKeys {
 		std::vector<uint32_t> values;
@@ -741,6 +790,8 @@ struct ResourcePlan {
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
+	// Results of scanning large descriptor tables, reused while the table bytes are unchanged.
+	mutable std::vector<ScanCacheEntry> scan_cache;
 };
 
 struct Program: ResourcePlan {

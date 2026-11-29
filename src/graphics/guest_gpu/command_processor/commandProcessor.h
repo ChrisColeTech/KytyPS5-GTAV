@@ -15,6 +15,8 @@
 
 namespace Libs::Graphics {
 
+class GuestGpu;
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
 enum class Pm4ProcessResult { Complete, Blocked };
@@ -33,12 +35,32 @@ struct IndirectDrawRegisters {
 	uint32_t draw_index;
 };
 
+// The GS user-data slots an indirect draw packet patches; false when the shaders must read the
+// records from the CPU. Shared by the executing draw and the enqueue-time prefetch scan so
+// both derive the same ShaderIndirectOffsets.
+bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
+
+enum class Pm4SuspendReason : uint32_t {
+	None         = 0,
+	WaitRegMem   = 1,
+	Rewind       = 2,
+	MemSemaphore = 3,
+	Predication  = 4,
+	AsyncPipeline = 5,
+};
+
 class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
 
 private:
 	friend class CommandProcessor;
+	// graphicsRun.cpp: suspends the ring executing on the calling thread.
+	friend bool SuspendCurrentPm4();
+	// graphicsRun.cpp: withdraws a suspension once the async wait budget ran out.
+	friend void CancelCurrentPm4Suspend();
+	// graphicsRun.cpp: pre-applies a blocked front's pending base packets.
+	friend class GuestGpu;
 
 	struct BufferCursor {
 		std::span<const uint32_t> commands;
@@ -50,6 +72,11 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	// Set when the ring suspended on an unarmed rewind: the lap is drained and the CP
+	// idles at the ring wrap, so the suspend points queued behind this submission name a
+	// lap boundary the front has already reached (see graphicsRun.cpp).
+	bool                      m_rewind_wait   = false;
+	Pm4SuspendReason          m_suspend_reason = Pm4SuspendReason::None;
 };
 
 class CommandProcessor {
@@ -115,11 +142,21 @@ public:
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
 
+	// Enqueue-time speculative prefetch: applies this submission's state-setting packets to
+	// this (shadow) processor and posts compile jobs for the dispatches it will reach. Never
+	// records work, never executes side effects, and never suspends. Advisory: unlike
+	// Process, an unsupported packet is skipped rather than fatal.
+	void PrefetchScan(std::span<const uint32_t> commands, int depth = 0);
+
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	// PrefetchScan's dispatch interception: the same input derivation the recording path
+	// performs, handed to PipelineCache's speculative lane.
+	void PrefetchDispatch(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z,
+	                      uint32_t mode);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

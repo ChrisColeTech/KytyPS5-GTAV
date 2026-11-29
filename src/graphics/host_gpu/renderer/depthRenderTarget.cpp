@@ -101,11 +101,10 @@ static vk::StencilOpState ConvertStencilState(
 	        state.compareMask, state.writeMask, reference};
 }
 
-[[nodiscard]] static vk::Format ResolveHostDepthAttachmentFormat(const CommandBuffer&     buffer,
+[[nodiscard]] static vk::Format ResolveHostDepthAttachmentFormat(const GraphicContext&   graphics,
                                                                  const DepthFormatPolicy& policy,
                                                                  bool     has_stencil,
                                                                  uint32_t samples) {
-	auto&      graphics         = buffer.GetGraphics();
 	const auto required_samples = vulkan_sample_count(samples);
 	const auto supports         = [&](vk::Format format) {
 		vk::ImageFormatProperties properties {};
@@ -127,7 +126,7 @@ static vk::StencilOpState ConvertStencilState(
 	return vk::Format::eUndefined;
 }
 
-static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
+static TextureCache::ImageDesc MakeDepthTargetDesc(const GraphicContext& graphics,
                                                   const HW::DepthRenderTarget& z,
                                                   bool write_buffer = false) {
 	const bool has_depth     = z.z_info.format != Prospero::DepthFormat::kInvalid;
@@ -182,7 +181,7 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 		DepthFatal("unsupported depth/stencil format pair");
 	}
 	const auto ideal_format = DepthAttachmentFormat(*policy, has_stencil);
-	const auto format = ResolveHostDepthAttachmentFormat(buffer, *policy, has_stencil, samples);
+	const auto format = ResolveHostDepthAttachmentFormat(graphics, *policy, has_stencil, samples);
 	if (format == vk::Format::eUndefined) {
 		DepthFatal("no host depth/stencil format supports required usage for %s",
 		           vk::to_string(ideal_format).c_str());
@@ -271,7 +270,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		DepthFatal("unsupported depth-to-color copy state");
 	}
 	if (!m_context.GetResolveCache().FindDepth(z, r.desc, r.image_id)) {
-		r.desc     = MakeDepthTargetDesc(buffer, z);
+		r.desc     = MakeDepthTargetDesc(buffer.GetGraphics(), z);
 		r.image_id = m_context.GetTextureCache().FindImage(r.desc);
 		m_context.GetResolveCache().SetDepth(z, r.desc, r.image_id);
 	}
@@ -333,8 +332,8 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		return false;
 	}
 
-	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
-	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);
+	auto  read_desc  = MakeDepthTargetDesc(buffer.GetGraphics(), z);
+	auto  write_desc = MakeDepthTargetDesc(buffer.GetGraphics(), z, true);
 	auto& cache      = m_context.GetTextureCache();
 	const auto read_id = cache.FindImage(read_desc);
 	BindRenderTarget(read_id);
@@ -427,6 +426,56 @@ vk::ImageAspectFlags RenderDepthInfo::AttachmentWriteAspects() const {
 		writes |= vk::ImageAspectFlagBits::eStencil;
 	}
 	return writes;
+}
+
+// Mirrors the register-derived part of ResolveRenderDepthTarget: attachment presence, host
+// format, aspects and sample count. It resolves no image and fails nothing, so the
+// enqueue-time prefetch can build a draw's pipeline key without the executing draw's cache.
+bool SynthesizeDepthTarget(const GraphicContext& graphics, const HW::Context& hw,
+                           RenderDepthInfo& r) {
+	r = {};
+	const auto& z           = hw.GetDepthRenderTarget();
+	const auto& rc          = hw.GetRenderControl();
+	const auto& dc          = hw.GetDepthControl();
+	const bool  has_depth   = z.z_info.format != Prospero::DepthFormat::kInvalid;
+	const bool  has_stencil = z.stencil_info.format != Prospero::StencilFormat::kInvalid;
+	const bool  depth_active =
+	    has_depth &&
+	    (dc.z_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.copy_depth_to_color ||
+	     (rc.depth_compress_disable && z.z_info.htile_acceleration));
+	const bool stencil_active =
+	    has_stencil && (dc.stencil_enable || rc.stencil_clear_enable || rc.copy_stencil_to_color);
+	if (!depth_active && !stencil_active) {
+		return false;
+	}
+	// States the recording path rejects, or whose attachment it would not make, speculate
+	// nothing rather than risk a key the draw never asks for.
+	if (rc.copy_stencil_to_color || rc.copy_depth_to_color || !z.z_info.HasValidTextureCompatibility() ||
+	    !z.stencil_info.HasValidTextureCompatibility() ||
+	    dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
+	    z.depth_view.slice_start > z.depth_view.slice_max || !z.size.valid ||
+	    z.z_info.max_mip_level != 0 || z.shading_rate_encoding > 1 ||
+	    (z.shading_rate_encoding != 0 && !z.z_info.htile_acceleration)) {
+		return false;
+	}
+	const auto samples = render_sample_count(z.z_info.num_samples);
+	if (samples == 0) {
+		return false;
+	}
+	const auto* policy = FindDepthFormatPolicy(z.z_info.format);
+	if (policy == nullptr) {
+		return false;
+	}
+	const auto format = ResolveHostDepthAttachmentFormat(graphics, *policy, has_stencil, samples);
+	if (format == vk::Format::eUndefined) {
+		return false;
+	}
+	r.desc.view_info.format = format;
+	r.desc.view_info.aspect = ImageAspectMask(format);
+	r.desc.info.samples     = samples;
+	// Key presence only: the recording path resolves the real image before it binds.
+	r.image_id = ImageId {0};
+	return true;
 }
 
 } // namespace Libs::Graphics

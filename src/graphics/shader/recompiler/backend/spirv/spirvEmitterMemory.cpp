@@ -1109,16 +1109,137 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 			    const auto byte = Binary(
 			        state, spv::OpBitwiseAnd, TypeU32(state),
 			        Unary(state, spv::OpUConvert, TypeU32(state), address), ConstantU32(state, 3));
-			    return Binary(state, spv::OpShiftRightLogical, TypeU32(state), word,
-			                  Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte,
-			                         ConstantU32(state, 3)));
-		    });
-		values[output] = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), values[output],
-		                          state.indirect_format_function, buffer.format, selector,
-		                          component, raw);
+	    return Binary(state, spv::OpShiftRightLogical, TypeU32(state), word,
+	                  Binary(state, spv::OpShiftLeftLogical, TypeU32(state), byte,
+	                         ConstantU32(state, 3)));
+	    });
+	values[output] = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), values[output],
+	                          state.indirect_format_function, buffer.format, selector,
+	                          component, raw);
 	}
 	return ConstructU32Composite(state, components, values);
+}
+
+// One whole format element per call: every channel of the selected format encodes from its
+// data component (zero when the store supplies none) and lands at the runtime base address,
+// in bounds and on a backed page. Whole-VGPR channels store their DWORD directly; sub-VGPR
+// channels merge into the DWORD that holds them, as the native sub-word paths do.
+void DefineIndirectBufferStoreFormat(ValueEmitContext& ctx) {
+	auto& state = ctx.state;
+	const auto type    = TypeU32(state);
+	const auto u64     = TypeU64(state);
+	const auto address = state.builder.AllocateId();
+	const auto format  = state.builder.AllocateId();
+	std::array<uint32_t, 4> data {};
+	for (auto& word: data) word = state.builder.AllocateId();
+	const auto signature = state.builder.Type(spv::OpTypeFunction, TypeVoid(state), u64,
+	                                          type, type, type, type, type);
+	state.indirect_store_format_function = state.builder.AllocateId();
+	state.builder.AddName(state.indirect_store_format_function, "store_indirect_buffer_format");
+	state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
+	                          state.indirect_store_format_function, spv::FunctionControlMaskNone,
+	                          signature);
+	state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
+	state.builder.AddFunction(spv::OpFunctionParameter, type, format);
+	for (const auto word: data) state.builder.AddFunction(spv::OpFunctionParameter, type, word);
+	EmitLabel(state, state.builder.AllocateId());
+	constexpr auto format_count =
+	    static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
+	const auto store_channel = [&](const Format::BufferFormatInfo& info, uint32_t channel,
+	                                uint32_t value) {
+		const auto encoded = EncodeFormattedStoreComponent(state, info, channel, value, 32u);
+		const auto at = Binary(state, spv::OpIAdd, u64, address,
+		                       ConstantU64(state, Format::GetFormatComponentByteOffset(info, channel)));
+		const auto bda = GetBdaPointer(state, at);
+		const auto present =
+		    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+		// The pagetable entry names the page's host base; only a backed page can store.
+		EmitIfCondition(state, present, [&]() {
+			const auto pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+			                          pointer, bda);
+			const auto bits = info.component_bits[channel];
+			if (bits == 32u) {
+				state.builder.AddFunction(spv::OpStore, pointer, encoded,
+				                          spv::MemoryAccessAlignedMask, 4);
+				return;
+			}
+			// A sub-VGPR channel merges into the DWORD that holds it.
+			const auto byte = Binary(
+			    state, spv::OpBitwiseAnd, type,
+			    Unary(state, spv::OpUConvert, type, at), ConstantU32(state, 3u));
+			const auto shift = Binary(state, spv::OpShiftLeftLogical, type, byte,
+			                          ConstantU32(state, 3u));
+			const auto ones = ConstantU32(state, bits == 0u ? 0u : (1u << bits) - 1u);
+			const auto mask = Binary(state, spv::OpShiftLeftLogical, type, ones, shift);
+			const auto merged = Binary(
+			    state, spv::OpShiftLeftLogical, type,
+			    Binary(state, spv::OpBitwiseAnd, type, encoded, ones), shift);
+			AtomicUpdate(state, pointer, IR::ResourceKind::Buffer, [&](uint32_t old) {
+				return Binary(
+				    state, spv::OpBitwiseOr, type,
+				    Binary(state, spv::OpBitwiseAnd, type, old,
+				           Unary(state, spv::OpNot, type, mask)),
+				    merged);
+			});
+		});
+	};
+	const auto EmitFormat = [&](uint32_t item) {
+		const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(item));
+		if (info.type == Format::ComponentType::Unknown || info.component_count > 4u) return;
+		for (uint32_t channel = 0; channel < info.component_count; ++channel) {
+			store_channel(info, channel, data[channel]);
+		}
+	};
+	EmitIndexSwitch(state, format, format_count, 0u, EmitFormat);
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
+// Stores a whole format element through a runtime-decoded descriptor: the geometry call keeps
+// the bounds element-sized, and the format call encodes and writes every channel.
+void StoreIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
+                            uint32_t components, uint32_t data) {
+	auto& state = ctx.state;
+	const auto geometry = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, TypeU32Composite(state, 4), geometry,
+	                          state.indirect_format_geometry_function, buffer.format);
+	const auto field = [&](uint32_t index) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, geometry, index);
+		return value;
+	};
+	const auto bytes     = field(0);
+	const auto alignment = Unary(state, spv::OpUConvert, TypeU64(state), field(3));
+	const auto base      = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
+	                      Unary(state, spv::OpNot, TypeU64(state), alignment));
+	const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
+	                                  ConstantU32(state, 0));
+	const auto nonempty = Binary(state, spv::OpINotEqual, TypeBool(state), bytes,
+	                              ConstantU32(state, 0));
+	const auto in_bounds = IndirectBufferInBounds(state, buffer, 0u, bytes, true);
+	EmitIfCondition(
+	    state, AndCondition(state, AndCondition(state, valid_format, nonempty), in_bounds), [&]() {
+		    std::array<uint32_t, 4> words {};
+		    for (uint32_t channel = 0; channel < 4u; ++channel) {
+			    if (channel >= components) {
+				    words[channel] = ConstantU32(state, 0);
+				    continue;
+			    }
+			    if (components == 1u) {
+				    words[channel] = data;
+				    continue;
+			    }
+			    words[channel] = state.builder.AllocateId();
+			    state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state),
+			                              words[channel], data, channel);
+		    }
+		    const auto call = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), call,
+		                              state.indirect_store_format_function, base, buffer.format,
+		                              words[0], words[1], words[2], words[3]);
+	    });
 }
 
 uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -1214,6 +1335,13 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto mem = ctx.Memory(inst);
 		const auto composite = ctx.Arg(inst, inst.NumArgs() - 2);
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+			// The descriptor reads stay in the shader: store through the runtime-decoded
+			// descriptor instead of a materialized candidate set.
+			const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst));
+			StoreIndirectFormatted(ctx, buffer, components, composite);
+			return;
+		}
 		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
 			const auto info = Format::GetFormatInfo(
 			    selected.formatted ? BufferFormat(ctx, selected) : Prospero::BufferFormat::kInvalid);
@@ -1396,8 +1524,26 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			const auto result = memory.typed ? LoadIndirectTyped(ctx, buffer, memory, components)
 			    : memory.formatted ? LoadIndirectFormatted(ctx, buffer, components, memory.coherent)
 			    : LoadIndirectBuffer(ctx, buffer, memory.data_bits, components, memory.coherent);
-			state.builder.AddFunction(spv::OpReturnValue, result);
-			state.builder.AddFunction(spv::OpFunctionEnd);
+		state.builder.AddFunction(spv::OpReturnValue, result);
+		state.builder.AddFunction(spv::OpFunctionEnd);
+		}
+	}
+}
+
+void DefineIndirectBufferStores(ValueEmitContext& ctx) {
+	auto& state = ctx.state;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			if (IR::BufferComponentCount(inst.GetOpcode()) == 0u) continue;
+			const auto& memory = ctx.Memory(inst);
+			if (memory.kind != IR::ResourceKind::IndirectBuffer ||
+			    !memory.SupportsIndirectBufferStore(inst.GetOpcode())) continue;
+			if (state.indirect_format_geometry_function == 0u ||
+			    state.indirect_store_format_function == 0u) {
+				DefineIndirectBufferFormats(ctx);
+				DefineIndirectBufferStoreFormat(ctx);
+			}
+			return;
 		}
 	}
 }

@@ -1164,6 +1164,19 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	}
 
 	LOGF("\t KernelStat: %s\n", path);
+	{
+		// GTA6 Test 01: raw bytes of the stat path, bypassing the guest-string formatter.
+		char hex[3 * 128 + 1];
+		size_t n = 0;
+		for (const auto* p = reinterpret_cast<const uint8_t*>(path);
+		     p != nullptr && n < 3 * 127 && *p != 0; ++p) {
+			std::snprintf(hex + n, 4, "%02x ", static_cast<unsigned>(*p));
+			n += 3;
+		}
+		hex[n] = '\0';
+		std::printf("GTA6 Test 01: KernelStat path bytes: %s\n", hex);
+		std::fflush(stdout);
+	}
 
 	// The guest root holds only mount points and has no host directory.
 	if (std::strcmp(path, "/") == 0) {
@@ -1177,7 +1190,7 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	const auto info = Common::File::GetInfo(real_file_name);
 	if (!info) {
-		LOGF("\t file not found\n");
+		LOGF("\t file not found: %s\n", real_file_name.string().c_str());
 		return KERNEL_ERROR_ENOENT;
 	}
 

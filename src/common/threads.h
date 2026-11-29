@@ -39,6 +39,8 @@ public:
 
 	void Lock();
 	void Unlock();
+	// Diagnostics only: never blocks; false when the lock is contended.
+	bool TryLock();
 
 	KYTY_CLASS_NO_COPY(Mutex);
 
@@ -46,11 +48,13 @@ private:
 	// A CRITICAL_SECTION.
 	alignas(8) unsigned char m_cs[40];
 #else
-	void Lock() { m_mutex.lock(); }
-	void Unlock() { m_mutex.unlock(); }
+ 	void Lock() { m_mutex.lock(); }
+ 	void Unlock() { m_mutex.unlock(); }
+ 	bool TryLock() { return m_mutex.try_lock(); }
 
 private:
-	std::recursive_mutex m_mutex;
+	// Recursive.
+ 	std::recursive_mutex m_mutex;
 #endif
 
 	friend class CondVar;

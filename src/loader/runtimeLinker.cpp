@@ -13,9 +13,11 @@
 #include "common/singleton.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/timer.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "kernel/eventFlag.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -23,6 +25,7 @@
 #include "loader/faultDiagnostics.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/systemContent.h"
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
@@ -57,6 +60,61 @@ void SetProgName(const std::string& name);
 } // namespace Libs::LibKernel
 
 namespace Loader {
+
+namespace {
+
+// GTA VI (PPSA38500) runs a progress watchdog on its own thread (entry 0x90847c190) that
+// fatals after 30 one-second checks of a render heartbeat without a change. A cold host
+// shader or pipeline compilation can exceed that, which is an emulator property, not a guest
+// defect. Widen the count while the module is still writable, matching the instructions
+// inside the watchdog body only so a different eboot is untouched.
+constexpr uint64_t Gta6WatchdogBegin = 0x90847c190ull;
+constexpr uint64_t Gta6WatchdogEnd   = 0x90847c5a0ull;
+
+uint32_t Gta6WatchdogTolerance() {
+	static const uint32_t tolerance = [] {
+		const char* text = std::getenv("KYTY_GTA6_WATCHDOG_COUNT");
+		if (text != nullptr) {
+			const auto value = std::strtoul(text, nullptr, 10);
+			return static_cast<uint32_t>(value != 0 ? value : 30u);
+		}
+		return 300u;
+	}();
+	return tolerance;
+}
+
+bool IsGta6() {
+	static const bool gta6 = [] {
+		std::string title_id;
+		return SystemContentParamSfoGetString("TITLE_ID", &title_id) && title_id == "PPSA38500";
+	}();
+	return gta6;
+}
+
+void WidenGta6WatchdogTolerance(uint64_t segment_addr, uint64_t segment_size) {
+	const auto tolerance = Gta6WatchdogTolerance();
+	if (!IsGta6() || tolerance <= 0x1e) {
+		return;
+	}
+	const auto begin = std::max(segment_addr, Gta6WatchdogBegin);
+	const auto end   = std::min(segment_addr + segment_size, Gta6WatchdogEnd);
+	if (begin >= end) {
+		return;
+	}
+	// mov r13d, 0x1e / mov r15d, 0x1e: 41 BD / 41 BF followed by imm32.
+	for (auto address = begin; address + 6u <= end; ++address) {
+		auto* code = reinterpret_cast<uint8_t*>(address);
+		if (code[0] == 0x41 && (code[1] == 0xBD || code[1] == 0xBF) && code[2] == 0x1e &&
+		    code[3] == 0x00 && code[4] == 0x00 && code[5] == 0x00) {
+			uint32_t value = tolerance;
+			std::memcpy(code + 2, &value, sizeof(value));
+			LOGF("GTA VI watchdog: progress count widened to %u at 0x%016" PRIx64 "\n", tolerance,
+			     address);
+		}
+	}
+}
+
+} // namespace
 
 Program::Program() = default;
 
@@ -623,6 +681,87 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// Stall-watchdog diagnostics (called from graphicsRun.cpp, gated there): the guest-sync
+// snapshot the crash path prints, without terminating. Every live guest thread's parked
+// rip and the event flag or condvar it waits, plus the global flag statistics with
+// last-activity times, so a loading stall names the sync edge that went silent. Unlike
+// the crash path, suspended threads are resumed.
+void KytyDumpGuestSyncDiagnostics() {
+	const auto current_tid = GetCurrentThreadId();
+	std::vector<Libs::LibKernel::PthreadDiagInfo> threads;
+	Libs::LibKernel::PthreadSnapshotDiagnostics(threads);
+	std::printf("--- Guest threads at stall (%zu live, now=%llums) ---\n", threads.size(),
+	            static_cast<unsigned long long>(Common::SteadyNs() / 1000000));
+	for (const auto& thread: threads) {
+		if (thread.os_thread_id == 0 || thread.os_thread_id == current_tid) {
+			continue;
+		}
+#ifdef _WIN32
+		HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+		                               THREAD_QUERY_INFORMATION,
+		    FALSE, static_cast<DWORD>(thread.os_thread_id));
+		if (handle == nullptr) {
+			continue;
+		}
+		if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+			CloseHandle(handle);
+			continue;
+		}
+		CONTEXT context {};
+		context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+		if (GetThreadContext(handle, &context) != FALSE) {
+			std::printf("  tid=%llu id=%d name=%s rip=0x%016" PRIx64 " rsp=0x%016" PRIx64,
+			            static_cast<unsigned long long>(thread.os_thread_id),
+			            thread.unique_id, thread.name.c_str(), context.Rip, context.Rsp);
+			// A thread running guest code may be spinning on guest memory: the qwords
+			// its pointer registers address tell which condition never became true.
+			if (context.Rip >= 0x900000000ull && context.Rip < 0x9c0000000ull) {
+				for (const auto reg: {context.R14, context.R15, context.R12, context.Rbx}) {
+					if (reg >= 0x10000u && IsReadableRange(reg, 8)) {
+						uint64_t word = 0;
+						std::memcpy(&word, reinterpret_cast<const void*>(reg), 8);
+						std::printf(" mem[0x%016" PRIx64 "]=0x%016" PRIx64, reg, word);
+					}
+				}
+			}
+			std::printf("\n");
+			if (!thread.waiting_cond.empty()) {
+				std::printf("    ^ waiting on condvar: %s\n", thread.waiting_cond.c_str());
+			}
+			if (!thread.waiting_ef.empty()) {
+				std::printf("    ^ waiting on event flag: %s\n", thread.waiting_ef.c_str());
+			}
+		}
+		ResumeThread(handle);
+		CloseHandle(handle);
+#endif
+	}
+	std::vector<Libs::LibKernel::CondDiagInfo> conds;
+	Libs::LibKernel::PthreadDumpCondDiag(conds);
+	std::printf("--- Condvar diagnostics (%zu known) ---\n", conds.size());
+	for (const auto& cond: conds) {
+		std::printf("  waits=%-8llu signals=%-8llu name=%s\n",
+		            static_cast<unsigned long long>(cond.waits),
+		            static_cast<unsigned long long>(cond.signals), cond.name.c_str());
+	}
+	std::vector<Libs::LibKernel::EventFlag::EventFlagDiagInfo> efs;
+	Libs::LibKernel::EventFlag::EventFlagDumpDiag(efs);
+	std::printf("--- EventFlag diagnostics (%zu known) ---\n", efs.size());
+	for (const auto& ef: efs) {
+		std::printf("  waits=%-8llu signals=%-8llu last_signal=%-6llums last_wait=%-6llums"
+		            " wait_caller=0x%016llx signal_caller=0x%016llx"
+		            " wait_tid=%d signal_tid=%d name=%s\n",
+		            static_cast<unsigned long long>(ef.waits),
+		            static_cast<unsigned long long>(ef.signals),
+		            static_cast<unsigned long long>(ef.last_signal_ms),
+		            static_cast<unsigned long long>(ef.last_wait_ms),
+		            static_cast<unsigned long long>(ef.last_wait_caller),
+		            static_cast<unsigned long long>(ef.last_signal_caller),
+		            ef.last_wait_tid, ef.last_signal_tid, ef.key.c_str());
+	}
+	std::fflush(stdout);
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -679,24 +818,51 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 		            info->r14, info->r15);
-		if (IsReadableRange(info->exception_address - 48, 96)) {
-			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
-			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
-			for (int i = 0; i < 96; i++) {
+		if (IsReadableRange(info->exception_address - 256, 512)) {
+			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 256);
+			std::printf("code (pc-256 .. pc+256, fault at byte 256):");
+			for (int i = 0; i < 512; i++) {
 				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
 			}
 			std::printf("\n");
 		}
-		uint64_t stack[32] {};
+		uint64_t stack[64] {};
 		const auto stack_words = FaultDiagnostics::CaptureStackWords(
 		    info->rsp, std::span<uint64_t>(stack), IsReadableRange);
-		std::printf("GTA6 Test 01: readable stack words=%zu/32\n", stack_words);
+		std::printf("GTA6 Test 01: readable stack words=%zu/64\n", stack_words);
 		if (stack_words != 0) {
 			std::printf("stack (first word may be the immediate caller's return address):");
 			for (size_t i = 0; i < stack_words; i++) {
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
 			std::printf("\n");
+		}
+		// Decode direct calls whose return address is on the stack: E8 rel32 at ret-5.
+		for (size_t i = 0; i < stack_words; ++i) {
+			const auto ret = stack[i];
+			if (ret < 0x10000u || !IsReadableRange(ret - 16, 32)) {
+				continue;
+			}
+			const auto* code = reinterpret_cast<const uint8_t*>(ret);
+			if (code[-5] == 0xE8u) {
+				int32_t rel = 0;
+				std::memcpy(&rel, code - 4, sizeof(rel));
+				const auto target = ret + rel;
+				std::printf("GTA6 Test 01: stack+%zu ret=0x%016" PRIx64
+				            " call=0x%016" PRIx64 "%s\n",
+				            i, ret, target,
+				            target == info->exception_address ? " <-- FAULT PC (direct call)" : "");
+			} else if (ret > 0x800000000ull && i < 4) {
+				// Likely a return address reached via an indirect call: dump the deciding code.
+				const auto* site = reinterpret_cast<const uint8_t*>(ret - 96);
+				std::printf("GTA6 Test 01: stack+%zu ret=0x%016" PRIx64
+				            " code (ret-96 .. ret+32):",
+				            i, ret);
+				for (int b = 0; b < 128; b++) {
+					std::printf("%s%02x", (b % 16 == 0) ? "\n " : " ", site[b]);
+				}
+				std::printf("\n");
+			}
 		}
 		void* frames[20] {};
 		const int depth = WalkGuestStack(info->rbp, info->rsp, frames, 20);
@@ -707,10 +873,154 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::fflush(stdout);
 	}
-	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
-	     " access=%u address=0x%016" PRIx64 "\n",
-	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
-	     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
+	{
+		// Dump the guest code image so writer sites of watchdog globals can be found
+		// offline (RIP-relative stores are scanned against the dump).
+		constexpr uint64_t dump_base = 0x900000000ull;
+		constexpr uint64_t dump_size = 0x20000000ull; // 512 MB
+		FILE* dump                 = nullptr;
+		fopen_s(&dump, "_Dump_guest_image.bin", "wb");
+		if (dump != nullptr) {
+			constexpr size_t    chunk = 0x10000;
+			std::vector<uint8_t> buffer(chunk);
+			uint64_t written = 0;
+			for (uint64_t offset = 0; offset < dump_size; offset += chunk) {
+				const auto* src = reinterpret_cast<const uint8_t*>(dump_base + offset);
+				if (!IsReadableRange(reinterpret_cast<uint64_t>(src), chunk)) {
+					break;
+				}
+				std::memcpy(buffer.data(), src, chunk);
+				if (fwrite(buffer.data(), 1, chunk, dump) != chunk) {
+					break;
+				}
+				written += chunk;
+			}
+			fclose(dump);
+			std::printf("GTA6 Test 01: guest image dump: 0x%llx bytes from 0x%llx\n",
+			            static_cast<unsigned long long>(written),
+			            static_cast<unsigned long long>(dump_base));
+		}
+	}
+	// Snapshot every live guest thread: where each one is parked explains what the
+	// faulting thread was waiting for.
+	std::vector<Libs::LibKernel::PthreadDiagInfo> threads;
+		Libs::LibKernel::PthreadSnapshotDiagnostics(threads);
+		const auto current_tid = GetCurrentThreadId();
+		std::printf("--- Guest threads at fault (%zu live) ---\n", threads.size());
+		for (const auto& thread: threads) {
+			if (thread.os_thread_id == 0 || thread.os_thread_id == current_tid) {
+				continue;
+			}
+			HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+			                               THREAD_QUERY_INFORMATION,
+			    FALSE, static_cast<DWORD>(thread.os_thread_id));
+			if (handle == nullptr) {
+				std::printf("  tid=%llu id=%d name=%s entry=0x%016" PRIx64
+				            " (context unavailable)\n",
+				    static_cast<unsigned long long>(thread.os_thread_id), thread.unique_id,
+				    thread.name.c_str(), thread.entry);
+				continue;
+			}
+			if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+				std::printf("  tid=%llu id=%d name=%s (suspend failed)\n",
+				    static_cast<unsigned long long>(thread.os_thread_id), thread.unique_id,
+				    thread.name.c_str());
+				CloseHandle(handle);
+				continue;
+			}
+			CONTEXT context {};
+			context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+			if (GetThreadContext(handle, &context) == FALSE) {
+				std::printf("  tid=%llu id=%d name=%s (context read failed)\n",
+				    static_cast<unsigned long long>(thread.os_thread_id), thread.unique_id,
+				    thread.name.c_str());
+				CloseHandle(handle);
+				continue;
+			}
+		std::printf("  tid=%llu id=%d name=%s rip=0x%016" PRIx64 " rsp=0x%016" PRIx64,
+		    static_cast<unsigned long long>(thread.os_thread_id), thread.unique_id,
+		    thread.name.c_str(), context.Rip, context.Rsp);
+		std::printf(" regs[rbx=%016" PRIx64 " rdi=%016" PRIx64 " rsi=%016" PRIx64
+		            " r12=%016" PRIx64 " r13=%016" PRIx64 " r14=%016" PRIx64
+		            " r15=%016" PRIx64 "]",
+		    context.Rbx, context.Rdi, context.Rsi, context.R12, context.R13, context.R14,
+		    context.R15);
+		// A thread running guest code may be spinning on guest memory: the qwords its
+		// pointer registers address tell which condition never became true.
+		if (context.Rip >= 0x900000000ull && context.Rip < 0x9c0000000ull) {
+			for (const auto reg : {context.R14, context.R15, context.R12, context.Rbx}) {
+				if (reg >= 0x10000u && IsReadableRange(reg, 8)) {
+					uint64_t word = 0;
+					std::memcpy(&word, reinterpret_cast<const void*>(reg), 8);
+					std::printf(" mem[0x%016" PRIx64 "]=0x%016" PRIx64, reg, word);
+				}
+			}
+		}
+			uint64_t stack_words[64] {};
+			if (IsReadableRange(context.Rsp, sizeof(stack_words))) {
+				std::memcpy(stack_words, reinterpret_cast<const void*>(context.Rsp),
+				            sizeof(stack_words));
+				std::printf(" stack=[%016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "]",
+				    stack_words[0], stack_words[1], stack_words[2], stack_words[3]);
+				// Deeper stack words that return into the emulator image identify the
+				// HLE function each thread is parked inside; guest-image words trace
+				// the guest call chain that reached it.
+				int emu_shown = 0, guest_shown = 0;
+				for (size_t w = 0; w < 64 && (emu_shown < 6 || guest_shown < 10); w++) {
+					if (stack_words[w] >= 0x140000000ull && stack_words[w] < 0x142000000ull &&
+					    emu_shown < 6) {
+						std::printf("%s ret_emu+0x%llx", emu_shown == 0 ? " emu=[" : " ",
+						            static_cast<unsigned long long>(stack_words[w] - 0x140000000ull));
+						emu_shown++;
+					} else if (stack_words[w] >= 0x900000000ull && stack_words[w] < 0x9c0000000ull &&
+					           guest_shown < 10) {
+						std::printf("%s ret_guest+0x%llx",
+						            guest_shown == 0 ? " guest=[" : " ",
+						            static_cast<unsigned long long>(stack_words[w] - 0x900000000ull));
+						guest_shown++;
+					}
+				}
+				if (emu_shown != 0) std::printf("]");
+				if (guest_shown != 0) std::printf("]");
+			}
+		std::printf("\n");
+		if (!thread.waiting_cond.empty()) {
+			std::printf("    ^ waiting on condvar: %s\n", thread.waiting_cond.c_str());
+		}
+		if (!thread.waiting_ef.empty()) {
+			std::printf("    ^ waiting on event flag: %s\n", thread.waiting_ef.c_str());
+		}
+			// The process is about to terminate; leaving the thread suspended is fine.
+			CloseHandle(handle);
+		}
+		std::vector<Libs::LibKernel::CondDiagInfo> conds;
+		Libs::LibKernel::PthreadDumpCondDiag(conds);
+		std::printf("--- Condvar diagnostics (%zu known) ---\n", conds.size());
+		for (const auto& cond: conds) {
+			std::printf("  waits=%-8llu signals=%-8llu name=%s\n",
+			    static_cast<unsigned long long>(cond.waits),
+			    static_cast<unsigned long long>(cond.signals), cond.name.c_str());
+		}
+		std::vector<Libs::LibKernel::EventFlag::EventFlagDiagInfo> efs;
+		Libs::LibKernel::EventFlag::EventFlagDumpDiag(efs);
+		std::printf("--- EventFlag diagnostics (%zu known) ---\n", efs.size());
+		for (const auto& ef: efs) {
+			std::printf("  waits=%-8llu signals=%-8llu last_signal=%-6llums last_wait=%-6llums"
+			            " wait_caller=0x%016llx signal_caller=0x%016llx"
+			            " wait_tid=%d signal_tid=%d name=%s\n",
+			    static_cast<unsigned long long>(ef.waits),
+			    static_cast<unsigned long long>(ef.signals),
+			    static_cast<unsigned long long>(ef.last_signal_ms),
+			    static_cast<unsigned long long>(ef.last_wait_ms),
+			    static_cast<unsigned long long>(ef.last_wait_caller),
+			    static_cast<unsigned long long>(ef.last_signal_caller),
+			    ef.last_wait_tid, ef.last_signal_tid, ef.key.c_str());
+		}
+		std::fflush(stdout);
+		EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
+		     " access=%u address=0x%016" PRIx64 "\n",
+		     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
+		     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
 }
 
 static void EncodeId64(uint16_t in_id, std::string* out_id) {
@@ -1690,6 +2000,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 
 			if (Common::VirtualMemory::IsExecute(mode)) {
 				PatchGuestCode(segment_addr, segment_memory_size);
+				WidenGta6WatchdogTolerance(segment_addr, segment_memory_size);
 				executable_segments.emplace_back(segment_addr, segment_file_size);
 			}
 
@@ -1752,6 +2063,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			totals.insertq += result.insertq;
 			totals.rdpid += result.rdpid;
 			totals.clwb += result.clwb;
+			totals.clzero += result.clzero;
 			totals.rdtsc += result.rdtsc;
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
@@ -1778,7 +2090,8 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			                                  {"EXTRQ", totals.extrq},
 			                                  {"INSERTQ", totals.insertq},
 			                                  {"RDPID", totals.rdpid},
-			                                  {"CLWB", totals.clwb}}) {
+			                                  {"CLWB", totals.clwb},
+			                                  {"CLZERO", totals.clzero}}) {
 				combined += counts;
 				if (!details.empty()) details += "; ";
 				details += fmt::format("{}: native={}, trapped={}, skipped={}", name, counts.native,

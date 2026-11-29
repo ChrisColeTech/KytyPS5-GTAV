@@ -4124,6 +4124,137 @@ uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
 	return cmd;
 }
 
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadsActive(CommandBuffer* buf, uint32_t stream_id,
+                                                 const uint32_t* workload_ids,
+                                                 uint32_t        workload_count) {
+	return AgcDcbSetWorkloadsActive(buf, stream_id, workload_ids, workload_count);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadComplete(CommandBuffer* buf, uint32_t stream_id,
+                                                  uint32_t workload_id) {
+	return AgcDcbSetWorkloadComplete(buf, stream_id, workload_id);
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbSetShRegisterDirectGetSize() {
+	PRINT_NAME();
+
+	return 3u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbSetUcRegisterDirectGetSize() {
+	PRINT_NAME();
+
+	return 3u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbSetIndexSizeGetSize() {
+	PRINT_NAME();
+
+	return 3u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbSetIndexBufferGetSize() {
+	PRINT_NAME();
+
+	return 3u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbSetIndexCountGetSize() {
+	PRINT_NAME();
+
+	return 2u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectGetSize() {
+	PRINT_NAME();
+
+	return 5u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbDrawIndirectMultiGetSize() {
+	PRINT_NAME();
+
+	return 16u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMultiGetSize() {
+	PRINT_NAME();
+
+	return 10u * 4u;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, const volatile void* address,
+                                         uint32_t size_in_bytes) {
+	PRINT_NAME();
+
+	return AgcDcbPrimeUtcl2(buf, address, size_in_bytes);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, const volatile void* address,
+                                         uint32_t size_in_bytes) {
+	PRINT_NAME();
+
+	if (buf == nullptr) {
+		return nullptr;
+	}
+
+	auto* cmd = buf->AllocateDW(5);
+
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+
+	const auto address_value = reinterpret_cast<uint64_t>(address);
+	cmd[0]                   = KYTY_PM4(5, Pm4::IT_NOP, 0u);
+	cmd[1]                   = 0u;
+	cmd[2]                   = static_cast<uint32_t>(address_value);
+	cmd[3]                   = static_cast<uint32_t>(address_value >> 32u);
+	cmd[4]                   = size_in_bytes;
+
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
+                                           uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+	return AgcAcbMemSemaphore(buf, address, mailbox, signal_type, op);
+}
+
+uint32_t KYTY_SYSV_ABI AgcAcbAtomicGdsGetSize() {
+	PRINT_NAME();
+
+	return 11u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcAcbPrimeUtcl2GetSize() {
+	PRINT_NAME();
+
+	return 5u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbAtomicGdsGetSize() {
+	PRINT_NAME();
+
+	return 11u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcAcbDmaDataGetSize() {
+	PRINT_NAME();
+
+	return 7u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcAcbDispatchIndirectGetSize() {
+	PRINT_NAME();
+
+	return 4u * 4u;
+}
+
+uint32_t KYTY_SYSV_ABI AgcDcbGetLodStatsGetSize() {
+	PRINT_NAME();
+
+	return 5u * 4u;
+}
+
 } // namespace Agc
 
 namespace AgcDriver {

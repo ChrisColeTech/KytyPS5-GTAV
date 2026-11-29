@@ -110,6 +110,7 @@ private:
 
 	[[nodiscard]] bool Refresh(Memory& memory);
 	void               MarkDirty(Memory& memory, size_t begin, size_t end);
+	void               DumpCensus(const char* why) const;
 	template <bool track>
 	void     Watch(const Memory& memory, size_t begin, size_t end);
 	void     Unwatch(const Memory& memory);
@@ -132,6 +133,9 @@ private:
 
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
+	// Serializes every entry point: the executing ring and speculative compile workers both
+	// materialize programs, and both may acquire views and intern elements.
+	std::mutex                           m_heap_mutex;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	std::vector<std::unique_ptr<Memory>> m_memories;
 	std::vector<View*>                   m_active; // Acquired since the last commit.
@@ -146,6 +150,7 @@ private:
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
 	uint64_t                                          m_held_serial = 0; // Image::serials.
+	uint32_t                                          m_next_census = 8192u; // Gated by env.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;

@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gpuWorkTrace.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -632,9 +633,15 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 		const auto& resource = info.resources[i];
 		// RDNA2 OOB_SELECT=2 only checks NumRecords != 0. A constant attribute still
 		// fetches its entire format; NumRecords is not a byte count in this mode.
+		const uint64_t byte_size =
+		    ShaderRecompiler::Format::GetFormatInfo(resource.Format()).byte_size;
+		const uint64_t base = resource.Base48();
+		const uint64_t end  = base + byte_size;
+		// A constant attribute may sit before the coalesced buffer base. Subtracting it
+		// directly underflowed to a ~48-bit extent (and a 0x3... invalid access).
 		const uint64_t extent = resource.OutOfBounds() == 2
-		                            ? resource.Base48() - buffer.addr +
-		                                  ShaderRecompiler::Format::GetFormatInfo(resource.Format()).byte_size
+		                            ? (end >= base && end > buffer.addr ? end - buffer.addr
+		                                                                : byte_size)
 		                            : buffer.num_records;
 		size = std::max(size, extent);
 	}
@@ -673,14 +680,35 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
 		const auto  size   = VertexBufferDescriptorSize(i, vs_input_info);
-		sizes[i]           = size;
+		sizes[i]           = 0;
 		if (size == 0) {
 			continue;
 		}
 		if (vertex.addr == 0 || size > UINT64_MAX - vertex.addr) {
-			EXIT("invalid vertex buffer range: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-			     vertex.addr, size);
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("vertex buffer range skipped: binding=%d addr=0x%016" PRIx64
+				     " size=0x%016" PRIx64 " stride=%u records=%u\n",
+				     i, vertex.addr, size, vertex.stride, vertex.num_records);
+			}
+			continue;
 		}
+		if (!GuestRange {vertex.addr, 1u}.Valid()) {
+			// A descriptor the guest never wrote, or one this stage's SRT decoding misread:
+			// name its fields and the stage so the failing layout can be identified. The
+			// binding is left empty instead of ending the process, so the draw (and the
+			// rest of the frame) still runs while the bad layout is diagnosed.
+			const auto* module = vs_input_info.stage.module;
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("vertex buffer descriptor outside guest memory: binding=%d addr=0x%016" PRIx64
+				     " size=0x%016" PRIx64 " stride=%u records=%u vs=0x%016" PRIx64 "\n",
+				     i, vertex.addr, size, vertex.stride, vertex.num_records,
+				     module != nullptr ? module->id : 0u);
+			}
+			continue;
+		}
+		sizes[i]             = size;
 		ranges[range_count++] = {.base_address = vertex.addr, .requested_end = vertex.addr + size};
 	}
 
@@ -880,6 +908,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
+		return false;
+	}
+
+	// A pipeline compiled asynchronously suspends the ring: nothing was recorded yet, so
+	// the re-executed packet records the whole draw with the finished pipeline.
+	if (!m_context.GetPipelineCache().PrepareGraphicsPipeline(buffer, state, targets)) {
 		return false;
 	}
 
@@ -1125,6 +1159,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	GpuWorkTrace::Add(emit.indirect.address != 0
+	                      ? static_cast<uint32_t>(GpuWorkTrace::Kind::DrawIndirect)
+	                      : static_cast<uint32_t>(GpuWorkTrace::Kind::Draw),
+	                  static_cast<uint32_t>(state.topology), vertex_stages.front().stage.module->id,
+	                  state.ps_active && state.ps_input_info.stage.module != nullptr
+	                      ? state.ps_input_info.stage.module->id
+	                      : 0,
+	                  (static_cast<uint64_t>(draw.index_count) << 32u) | draw.instance_count,
+	                  emit.indirect.address);
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);

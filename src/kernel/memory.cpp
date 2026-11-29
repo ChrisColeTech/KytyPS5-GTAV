@@ -807,10 +807,13 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 }
 
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
-	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsGpuThread()) {
-			return false;
-		}
+	// The GPU-modified range set is owned by the GPU thread, so only the GPU thread may consult it
+	// and download GPU-written bytes here. Off the GPU thread (asynchronous shader materialization)
+	// a GPU address range is still readable from its guest backing: descriptor/image heaps are
+	// written by the CPU, and refusing the read made indirect image resolution fail, skipping the
+	// draw that releases the frame-batch gates (loading-to-gameplay deadlock).
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
+	    Graphics::GuestGpu::IsGpuThread()) {
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			buffers.ReadMemory(vaddr, size);

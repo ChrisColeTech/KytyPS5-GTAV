@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cinttypes>
+#include <cstdio>
+#include <functional>
 #include <iterator>
 #include <xxhash.h>
 
@@ -91,6 +94,14 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	                               limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
 	                               limits.maxPerStageUpdateAfterBindResources}) <
 	                     IR::ImageHeapCapacity);
+	static const bool census_enabled = std::getenv("KYTY_IMAGE_HEAP_STATS") != nullptr;
+	if (census_enabled) {
+		std::printf("IMAGEHEAP[limits]: capacity=%u set=%u stage=%u resources=%u\n",
+		            IR::ImageHeapCapacity, limits.maxDescriptorSetUpdateAfterBindSampledImages,
+		            limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
+		            limits.maxPerStageUpdateAfterBindResources);
+		std::fflush(stdout);
+	}
 
 	const vk::DescriptorBindingFlags binding_flags =
 	    vk::DescriptorBindingFlagBits::ePartiallyBound |
@@ -140,6 +151,9 @@ ImageHeap::~ImageHeap() {
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
 	KYTY_PROFILER_FUNCTION();
+	// Materialization runs on the executing ring and on speculative compile workers; both
+	// intern elements, create views and refresh tables.
+	std::scoped_lock lock {m_heap_mutex};
 	const auto size = request.size & ~uint64_t {3};
 	if (request.count == 0u || request.step == 0u ||
 	    ((request.base | request.first | request.step) & 3u) != 0u) {
@@ -191,6 +205,15 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		                                                  .root    = root});
 		created->slots.resize(bytes / 4u + 1u);
 		created->buffer = SlotBuffer(m_context, bytes);
+		static const bool census_enabled = std::getenv("KYTY_IMAGE_HEAP_STATS") != nullptr;
+		if (census_enabled) {
+			std::printf("IMAGEHEAP[view]: base=0x%016" PRIx64 " size=0x%016" PRIx64
+			            " step=%" PRIu64 " first=%" PRIu64 " count=%" PRIu64
+			            " limit=%" PRIu64 " min_count=%" PRIu64 "\n",
+			            request.base, size, request.step, first, count, limit,
+			            std::min(limit, Probes(bytes, first, request.step)));
+			std::fflush(stdout);
+		}
 		UpdateProbes(*created, 0u, bytes);
 		// The first upload also clears the slots no probe selects.
 		created->dirty_begin = 0;
@@ -277,7 +300,7 @@ void ImageHeap::Unwatch(const Memory& memory) {
 }
 
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
-	std::scoped_lock lock {m_mutex};
+	std::scoped_lock lock {m_heap_mutex, m_mutex};
 	for (auto& memory: m_memories) {
 		// Watches cover whole pages, so a write next to the table must unwatch its page too.
 		const auto origin = Common::AlignDown(memory->base, TRACKER_PAGE_SIZE);
@@ -345,6 +368,11 @@ uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
 		element.key   = key;
 		element.kind  = kind;
 		m_pending.push_back(found->second);
+		static const bool census_enabled = std::getenv("KYTY_IMAGE_HEAP_STATS") != nullptr;
+		if (census_enabled && found->second >= m_next_census) {
+			DumpCensus("milestone");
+			m_next_census = static_cast<uint32_t>(found->second) + 8192u;
+		}
 	}
 	++m_elements[found->second].refs;
 	return arm << IR::ImageHeapKindShift | found->second;
@@ -450,6 +478,7 @@ uint32_t ImageHeap::Allocate() {
 	}
 	if (m_free.empty()) {
 		if (m_elements.size() == IR::ImageHeapCapacity) {
+			DumpCensus("exhausted");
 			EXIT("image heaps exceed %u resident images\n", IR::ImageHeapCapacity);
 		}
 		m_elements.emplace_back();
@@ -459,6 +488,59 @@ uint32_t ImageHeap::Allocate() {
 	m_free.pop_back();
 	m_elements[index] = {};
 	return index;
+}
+
+// Names what holds elements when the heap runs out: live slots, views of idle tables and
+// unrecycled retirements. Printed on exhaustion and, with KYTY_IMAGE_HEAP_STATS, at each
+// allocation milestone.
+void ImageHeap::DumpCensus(const char* why) const {
+	size_t live = 0, zero = 0, stale = 0, buried = 0, refs = 0, peak_refs = 0, indexed = 0;
+	for (size_t index = 1; index < m_elements.size(); ++index) {
+		const auto& element = m_elements[index];
+		refs += element.refs;
+		peak_refs = std::max<size_t>(peak_refs, element.refs);
+		if (element.refs != 0u) {
+			++live;
+			switch (element.state) {
+				case State::Live: break;
+				case State::Stale: ++stale; break;
+				case State::Buried: ++buried; break;
+			}
+		} else {
+			++zero;
+		}
+	}
+	indexed = m_index.size();
+	size_t views = 0, slots = 0;
+	for (const auto& memory: m_memories) {
+		for (const auto& view: memory->views) {
+			++views;
+			slots += view->count;
+		}
+	}
+	std::printf("IMAGEHEAP[%s]: elements=%zu live=%zu zero=%zu stale=%zu buried=%zu refs=%zu "
+	            "peak_refs=%zu index=%zu free=%zu retired=%zu pending=%zu held=%zu dcc=%zu "
+	            "released=%zu memories=%zu views=%zu probes=%zu\n",
+	            why, m_elements.size(), live, zero, stale, buried, refs, peak_refs, indexed,
+	            m_free.size(), m_retired.size(), m_pending.size(), m_held.size(), m_dcc.size(),
+	            m_released.size(), m_memories.size(), views, slots);
+	// A handful of tables holding the most slots identifies a resident table that a draw keeps.
+	std::vector<std::pair<size_t, const Memory*>> largest;
+	largest.reserve(m_memories.size());
+	for (const auto& memory: m_memories) {
+		size_t held = 0;
+		for (const auto& view: memory->views) held += view->count;
+		largest.emplace_back(held, memory.get());
+	}
+	std::ranges::sort(largest, std::greater<> {}, &std::pair<size_t, const Memory*>::first);
+	for (size_t i = 0; i < largest.size() && i < 5u; ++i) {
+		const auto& [held, memory] = largest[i];
+		std::printf("IMAGEHEAP[%s]: table[%zu] base=0x%016" PRIx64 " size=0x%016" PRIx64
+		            " views=%zu probes=%zu draw=%" PRIu64 " idle=%u dead=%zu\n",
+		            why, i, memory->base, memory->size, memory->views.size(), held,
+		            memory->draw, memory->idle, memory->dead.size());
+	}
+	std::fflush(stdout);
 }
 
 void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
@@ -501,6 +583,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
+	std::scoped_lock lock {m_heap_mutex};
 	auto& textures = m_context.GetTextureCache();
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
@@ -587,6 +670,7 @@ void ImageHeap::WriteDescriptors() {
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+	std::scoped_lock lock {m_heap_mutex};
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
@@ -640,6 +724,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	// The range's images are freed. Their words stay null, even once it is mapped again, until
 	// their descriptors change; other changes wait for discovery.
+	std::scoped_lock heap_lock {m_heap_mutex};
 	TakeChanges();
 	const auto other = [&](const Image::HeapChange& change) {
 		return !ImageRangeOverlaps(change.data, {address, size});
@@ -661,6 +746,7 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::RunGarbageCollector() {
+	std::scoped_lock heap_lock {m_heap_mutex};
 	std::scoped_lock lock {m_mutex};
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;

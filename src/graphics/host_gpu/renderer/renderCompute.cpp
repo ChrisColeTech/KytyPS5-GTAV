@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/gpuWorkTrace.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -31,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -39,6 +41,44 @@
 #include <vector>
 
 namespace Libs::Graphics {
+// Hang forensics only: submit after every dispatch so a device lost names one shader.
+static bool FlushDispatchesEnabled() {
+	static const bool enabled = std::getenv("KYTY_FLUSH_DISPATCHES") != nullptr;
+	return enabled;
+}
+
+// Hang forensics only: KYTY_DISPATCH_DUMP_ID=<program id> names the bindings of the first few
+// dispatches of one shader and prints the head of every bound buffer, so a data-dependent
+// traversal hang can be told apart from a mistranslated loop.
+static bool DispatchDumpDue(uint64_t program_id) {
+	static const char* env = std::getenv("KYTY_DISPATCH_DUMP_ID");
+	static const auto  want = env != nullptr ? std::strtoull(env, nullptr, 0) : uint64_t {0};
+	if (want == 0 || program_id != want) return false;
+	static std::atomic<uint32_t> dumped {0};
+	return dumped.fetch_add(1, std::memory_order_relaxed) < 20000;
+}
+
+static void DumpDispatchBindingHead(
+    uint64_t program_id, uint64_t tick, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+    const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	LOGF("Dispatch dump: tick=%" PRIu64 " program=0x%016" PRIx64 " buffers=%zu images=%zu\n", tick,
+	     program_id, program.info.buffers.size(), program.info.images.size());
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto r = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		LOGF("  dump buffer[%u]: addr=0x%012" PRIx64 " stride=%u records=%u format=%u\n", i,
+		     r.Base48(), r.Stride(), r.NumRecords(), r.RawFormat());
+		std::array<uint32_t, 8> words {};
+		if (r.Base48() != 0 && GuestRange {r.Base48(), words.size() * sizeof(uint32_t)}.Valid() &&
+		    LibKernel::Memory::TryReadBufferBacking(r.Base48(), words.data(),
+		                                            words.size() * sizeof(uint32_t))) {
+			LOGF("    head %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+			     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "\n",
+			     words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+		} else {
+			LOGF("    (buffer head unreadable)\n");
+		}
+	}
+}
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -347,6 +387,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	// A pipeline compiled asynchronously suspends the ring: nothing was recorded yet, so
+	// the re-executed packet records the whole dispatch with the finished pipeline.
+	if (!m_context.GetPipelineCache().PrepareComputePipeline(input_info)) return;
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -369,6 +412,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	GpuWorkTrace::Add(static_cast<uint32_t>(GpuWorkTrace::Kind::Dispatch), 0,
+	                  input_info.stage.module->id, thread_group_x, thread_group_y,
+	                  thread_group_z);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -461,6 +507,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
+	if (DispatchDumpDue(input_info.stage.module->id)) {
+		DumpDispatchBindingHead(input_info.stage.module->id,
+		                        m_context.GetCommandScheduler().CurrentTick(), program, resources);
+	}
+
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -487,6 +538,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (FlushDispatchesEnabled()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 	ResetBindings();
 }
 
@@ -498,9 +552,27 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
-		return;
+	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+		if (args.x == 0 || args.y == 0 || args.z == 0) {
+			return;
+		}
+		// The argument buffer is guest-visible and can hold uninitialized data when its
+		// producer never ran (a budget-skipped or approximated dispatch). Submitting
+		// dimensions past the device limit is invalid and hung the GPU (a driver TDR with
+		// billions of groups). Refuse such a dispatch instead of hanging the device.
+		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+		if (args.x > limits.maxComputeWorkGroupCount[0] ||
+		    args.y > limits.maxComputeWorkGroupCount[1] ||
+		    args.z > limits.maxComputeWorkGroupCount[2]) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				LOGF("GraphicsRenderDispatchIndirect: skipping invalid indirect dispatch groups="
+				     "%ux%ux%u shader=0x%016" PRIx64 " args=0x%016" PRIx64 "\n",
+				     args.x, args.y, args.z, buffer.GetShaders().GetCs().cs_regs.data_addr,
+				     args_addr);
+			}
+			return;
+		}
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
@@ -511,6 +583,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	// A pipeline compiled asynchronously suspends the ring: nothing was recorded yet, so
+	// the re-executed packet records the whole dispatch with the finished pipeline.
+	if (!m_context.GetPipelineCache().PrepareComputePipeline(input_info)) return;
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -533,6 +608,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	GpuWorkTrace::Add(static_cast<uint32_t>(GpuWorkTrace::Kind::DispatchIndirect), 0,
+	                  input_info.stage.module->id, args.x, args.y, args.z);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
@@ -543,6 +620,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (FlushDispatchesEnabled()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 	ResetBindings();
 }
 

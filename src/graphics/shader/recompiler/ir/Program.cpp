@@ -144,6 +144,7 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 	    .stage              = stage,
 	    .shader_hash        = shader_hash,
 	    .wave_size          = wave_size,
+	    .subgroup_size      = wave_size,
 	    .user_data_base     = user_data_base,
 	    .has_address_writes = has_address_writes,
 	    .info               = std::move(info),
@@ -464,9 +465,10 @@ void ValidateProgram(const Program& program) {
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
-				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
+				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode()) &&
+				    !memory.SupportsIndirectBufferStore(inst.GetOpcode())) {
 					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or formatted DWORD load");
+					            "or formatted DWORD load or store");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =

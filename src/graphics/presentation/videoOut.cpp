@@ -28,6 +28,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -80,6 +81,14 @@ enum class VideoOutEventKind : uintptr_t {
 };
 
 enum class FlipRequestSource { Cpu, GpuEop };
+
+// Presentation diagnostics, gated by KYTY_FLIP_TRACE: the flip request
+// lifecycle (reserve -> prepare -> complete -> present) lands in _kyty.txt so a
+// loading-to-gameplay stall can be localized to submission or completion.
+static bool FlipTraceEnabled() {
+	static const bool enabled = std::getenv("KYTY_FLIP_TRACE") != nullptr;
+	return enabled;
+}
 
 struct VideoOutEventState;
 
@@ -379,6 +388,9 @@ static void TriggerVideoOutEvents(VideoOutConfig& video_out, VideoOutEventKind k
 		Common::LockGuard lock(video_out.events->mutex);
 		queues = VideoOutEventQueuesFor(*video_out.events, kind);
 	}
+	if (FlipTraceEnabled()) {
+		LOGF("\tFLIPT trigger kind=%d registrations=%zu\n", static_cast<int>(kind), queues.size());
+	}
 	for (const auto& registration: queues) {
 		const auto result =
 		    EventQueue::KernelTriggerEvent(registration->handle, VideoOutEventId(kind),
@@ -413,6 +425,10 @@ static int RegisterVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoO
 		     "\t handle = %d\n"
 		     "\t udata  = 0x%016" PRIx64 "\n",
 		     static_cast<uint64_t>(eq), handle, reinterpret_cast<uint64_t>(udata));
+	} else {
+		LOGF("\tFLIPT register kind=%d eq=0x%016" PRIx64 " handle=%d udata=0x%016" PRIx64 "\n",
+		     static_cast<int>(kind), static_cast<uint64_t>(eq), handle,
+		     reinterpret_cast<uint64_t>(udata));
 	}
 	if (eq == EventQueue::KERNEL_EQUEUE_INVALID) {
 		return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
@@ -475,6 +491,8 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
 	if (!video_out->opened) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
+	LOGF("\tFLIPT unregister kind=%d eq=0x%016" PRIx64 " handle=%d\n", static_cast<int>(kind),
+	     static_cast<uint64_t>(eq), handle);
 	if (!EventQueue::KernelPinEqueue(eq)) {
 		return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
 	}
@@ -537,6 +555,12 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	}
 	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_arg, source, request_id)) {
 		return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
+	}
+	if (FlipTraceEnabled()) {
+		LOGF("\tFLIPT reserve id=%llu handle=%d index=%d mode=%d arg=%lld src=%s pend=%d\n",
+		     static_cast<unsigned long long>(request_id), handle, index, flip_mode,
+		     static_cast<long long>(flip_arg), source == FlipRequestSource::GpuEop ? "gpu" : "cpu",
+		     video_out->flip_status.flipPendingNum);
 	}
 	return OK;
 }
@@ -1017,6 +1041,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		if (request != m_requests.end()) {
 			m_cancelled_requests.splice(m_cancelled_requests.end(), m_requests, request);
 		}
+		if (FlipTraceEnabled()) {
+			LOGF("\tFLIPT prepare-stale id=%llu\n", static_cast<unsigned long long>(request_id));
+		}
 		return;
 	}
 	Graphics::Presenter::Frame* frame = nullptr;
@@ -1039,9 +1066,15 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	}
 	prepared->frame               = frame;
 	prepared->premultiplied_alpha = premultiplied_alpha;
+	if (FlipTraceEnabled()) {
+		LOGF("\tFLIPT prepare id=%llu\n", static_cast<unsigned long long>(request_id));
+	}
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
+	if (FlipTraceEnabled()) {
+		LOGF("\tFLIPT complete id=%llu\n", static_cast<unsigned long long>(request_id));
+	}
 	m_mutex.Lock();
 	auto request = std::find_if(m_requests.begin(), m_requests.end(),
 	                            [request_id](const auto& r) { return r.id == request_id; });
@@ -1152,6 +1185,9 @@ bool FlipQueue::Flip() {
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
 		}
+	} else if (FlipTraceEnabled()) {
+		LOGF("\tFLIPT flip group=%llu n=%zu NOT DUE\n", static_cast<unsigned long long>(group),
+		     count);
 	}
 
 	for (size_t i = 0; i < count; i++) {
@@ -1177,6 +1213,11 @@ bool FlipQueue::Flip() {
 		r.cfg->flip_status.currentBuffer            = r.index;
 		r.cfg->flip_status.flipPendingNum--;
 		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
+		if (FlipTraceEnabled()) {
+			LOGF("\tFLIPT presented id=%llu arg=%lld gc=%d\n",
+			     static_cast<unsigned long long>(r.id), static_cast<long long>(r.flip_arg),
+			     r.cfg->flip_status.gcQueueNum);
+		}
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
 		it = m_requests.erase(it);
 	}

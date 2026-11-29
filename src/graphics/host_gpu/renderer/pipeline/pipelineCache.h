@@ -14,9 +14,11 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -32,6 +34,12 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+
+namespace HW {
+class Context;
+class UserConfig;
+class Shader;
+} // namespace HW
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -170,10 +178,79 @@ private:
 
 	Common::File                             m_file;
 	std::mutex                               m_mutex;
-	std::condition_variable_any              m_ready;
+	std::condition_variable_any             m_ready;
 	std::queue<Common::UniqueFunction<void>> m_jobs;
 	// Declared last, so it drains the queue and joins before the rest is destroyed.
 	std::jthread m_thread;
+};
+
+// Runs pipeline-creation jobs off the recording thread. The GPU thread suspends the
+// submitting ring and retries it until the job's result is visible in the cache, so
+// long driver compilations cannot starve flips and other queues.
+class AsyncCompiler {
+public:
+	enum class JobKind : uint32_t { Module = 0, GraphicsPipeline = 1, ComputePipeline = 2 };
+	struct JobTag {
+		JobKind  kind = JobKind::Module;
+		uint64_t key  = 0;
+	};
+	struct Snapshot {
+		uint64_t posted       = 0;
+		uint64_t started      = 0;
+		uint64_t finished     = 0;
+		uint64_t depth        = 0;
+		JobKind  running_kind = JobKind::Module;
+		uint64_t running_key  = 0;
+		uint64_t running_ms   = 0;
+	};
+	AsyncCompiler();
+	~AsyncCompiler();
+	KYTY_CLASS_NO_COPY(AsyncCompiler);
+	uint64_t Post(Common::UniqueFunction<void>&& job, JobTag tag);
+	// Runs before queued Post jobs. A graphics pipeline gates the whole frame (its ring is
+	// suspended until it is created and the frame's gate releases and flip follow), so it must not
+	// wait behind the loading-to-gameplay compute module storm.
+	void PostPriority(Common::UniqueFunction<void>&& job, JobTag tag);
+	// Advisory work posted by the enqueue-time prefetch scan. It runs only after every
+	// execution-time job (Post/PostPriority), so speculation can never delay the ring's own
+	// dependency. A Boost of a prefetch job (the ring later retrying that exact key) promotes
+	// it to the front, turning speculation into the real dependency without re-posting.
+	uint64_t PostPrefetch(Common::UniqueFunction<void>&& job, JobTag tag);
+	// Moves an already-queued job to the front. A ring that keeps retrying the same draw
+	// suspends again on its own job every iteration: boosting makes that exact dependency
+	// run next instead of waiting behind every job posted since (the storm can bury it
+	// hundreds deep). Returns false when the job already ran or is running.
+	bool Boost(uint64_t job_id);
+	// Drains the queued jobs and joins. Safe to call again.
+	void Finish();
+	// Diagnostics: how many jobs were posted/started/finished, what is running and for how
+	// long, and how many are still queued.
+	[[nodiscard]] Snapshot GetSnapshot();
+
+private:
+	struct QueuedJob {
+		Common::UniqueFunction<void> job;
+		JobTag                       tag;
+		uint64_t                     id        = 0;
+		uint64_t                     posted_ns = 0;
+		bool                         speculative = false;
+	};
+	std::mutex                               m_mutex;
+	std::condition_variable_any              m_ready;
+	std::deque<QueuedJob>                    m_jobs;
+	std::atomic<uint64_t>                    m_next_id  = 0;
+	std::atomic<uint64_t>                    m_posted   = 0;
+	std::atomic<uint64_t>                    m_started  = 0;
+	std::atomic<uint64_t>                    m_finished = 0;
+	std::atomic<uint32_t>                    m_running_kind = 0;
+	std::atomic<uint64_t>                    m_running_key  = 0;
+	std::atomic<uint64_t>                    m_running_since_ns = 0;
+	// Declared last, so they drain the queue and join before the rest is destroyed.
+	// One thread by default; GTA VI's compile storm is throughput-bound and sets more.
+	std::vector<std::jthread> m_threads;
+	void WorkerRun(std::stop_token stop);
+	uint64_t PostWith(Common::UniqueFunction<void>&& job, JobTag tag, bool priority,
+	                  bool speculative);
 };
 
 // The owning renderer serializes access, including saves while the GPU is running.
@@ -187,6 +264,10 @@ public:
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
 	void Save();
+	// KYTY_PROGKEY_STATS: reports how many modules each ProgramKey accumulated, exposing
+	// per-frame recompile churn (a program with dozens of modules) versus key instability
+	// (many programs with one module each).
+	void DumpCacheStats();
 
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
@@ -196,17 +277,42 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Created by the enqueue-time prefetch scan, before any draw asked for this key.
+		bool                    speculated            = false;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// The same derivation as GetGraphicsPrograms, over the register state alone. Prefetch
+	// replays a shadow command processor's registers through this, so the generated params,
+	// ProgramKeys and specializations are identical to the executing draw's.
+	void BuildGraphicsPrograms(const HW::Context& ctx, const HW::UserConfig& user_config,
+	                           const HW::Shader& shaders, DrawRenderState& state);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
+	// Advisory enqueue-time prefetch: derives the same params/key GetComputeProgram would
+	// for this register state and posts its compile job on the speculative lane. Never
+	// blocks, never suspends, and reads guest memory only to seed the same translation the
+	// execution path will use. A packet whose shader/state cannot be staged is ignored.
+	void PrefetchCompute(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo input_info);
+	// Graphics counterpart: builds the draw's stages from the shadow register state and posts
+	// their module compiles on the speculative lane. `indirect_offsets`/`indirect_draw` mirror
+	// the draw's DrawRenderState; a state that disagrees with execution only seeds unused
+	// modules, it is never adopted for a different key.
+	void PrefetchGraphics(const HW::Context& ctx, const HW::UserConfig& user_config,
+	                      const HW::Shader& shaders, ShaderIndirectOffsets indirect_offsets,
+	                      bool indirect_draw);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	// True when the pipeline is ready in the cache. False after an asynchronous compile job
+	// was posted and the submitting ring suspended on it: the ring re-executes until the
+	// job finishes. Callers must skip the draw or dispatch without recording anything.
+	bool PrepareGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                             const DrawTargets& targets);
+	bool PrepareComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
 	friend struct PipelineCacheTestAccess;
@@ -224,6 +330,29 @@ private:
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		// Matches a module against the already-materialized snapshot, without re-reading
+		// guest memory: the async-module retry runs on the GPU thread, where a
+		// materialization fault can deadlock the fault handler's readback path.
+		[[nodiscard]] ShaderModule* FindMaterializedModule(
+		    ShaderRecompiler::IR::PushData::Window push_data);
+	};
+
+	// Programs are compiled per stage with what pipeline creation needs from them besides
+	// the key.
+	struct PendingModule {
+		std::atomic<bool> failed        = false;
+		// A call source cannot translate on the worker: the GPU thread retries inline.
+		std::atomic<bool> needs_runtime = false;
+		std::atomic<bool> done          = false;
+		// True when posted by the enqueue-time prefetch scan. Its runtime snapshot predates
+		// the executing draw, so its materialized descriptors must never be bound as-is:
+		// the executing ring discards it and derives its own exact job instead.
+		std::atomic<bool> speculative   = false;
+		// 0 = queued, 1 = running on the worker, 2 = finished (done may still be false).
+		std::atomic<uint32_t> state     = 0;
+		// AsyncCompiler job id, so a retry can boost this exact job to the queue front.
+		std::atomic<uint64_t> job_id    = 0;
+		Program           program;
 	};
 
 	struct ProgramKey {
@@ -249,8 +378,9 @@ private:
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
-	// Modules compiled per stage.
-	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
+	// Modules compiled per stage. Atomic: module compiles also run on the async compiler.
+	std::array<std::atomic<uint32_t>, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1>
+	                                                                 m_compiled {};
 	ProgramKey                             m_lookup_key;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
@@ -259,8 +389,38 @@ private:
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
+	// Posted compile jobs, so a retry can tell a still-running job from a fresh miss.
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<std::atomic<bool>>,
+	                   GraphicsPipelineKeyHash>
+	                                                             m_pending_graphics;
+	std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> m_pending_compute;
+	// Posted module-compile jobs: the requesting ring suspends and retries until the
+	// slot completes, so the long translation and driver module creation run off the
+	// recording thread (see PendingModule).
+	std::unordered_map<ProgramKey, std::shared_ptr<PendingModule>, ProgramKeyHash>
+	    m_pending_modules;
+	// Recording-thread probe: the last GetProgram miss was a still-pending async compile
+	// (not a skip), so its callers must not report a dispatch skip.
+	bool m_last_module_pending = false;
+	// Set while the enqueue-time prefetch scan derives inputs on the GPU thread: a cache
+	// miss posts its job on the speculative lane and returns instead of waiting inline.
+	bool m_prefetching = false;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Declared last so its jobs (which reference the maps above) finish before they die.
+	AsyncCompiler m_async_compiler;
+
+	// The exact key GetGraphicsPipeline would build for this draw.
+	[[nodiscard]] GraphicsPipelineKey MakeGraphicsPipelineKey(const HW::Context&      registers,
+	                                                           const HW::UserConfig&  user_config,
+	                                                           const DrawRenderState& state,
+	                                                           const DrawTargets&     targets);
+	// Enqueue-time speculation: when the shadow state already has every stage module, derive
+	// the same DrawTargets formats the executing draw will resolve and post the pipeline
+	// creation on the speculative lane. The executing draw later adopts it by key; a state
+	// that disagrees only creates a pipeline for a key no draw asks for.
+	void SpeculateGraphicsPipeline(const HW::Context& registers, const HW::UserConfig& user_config,
+	                               const DrawRenderState& state);
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -295,6 +455,13 @@ std::filesystem::path ShaderStorePath();
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
+// Serializes every driver-cache use: pipeline caches are externally synchronized, and
+// creations now run on the async compiler while the store thread saves the cache.
+std::mutex& DriverCacheMutex();
+
+// Count of module and pipeline compilations, watched by the stall watchdog: flips
+// continuing while this stays flat means the game's loading pipeline is stalled.
+[[nodiscard]] uint64_t PipelineCompileCount();
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,

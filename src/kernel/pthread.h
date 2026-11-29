@@ -4,6 +4,9 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <string>
+#include <vector>
+
 // IWYU pragma: no_include <pthread.h>
 
 extern "C" {
@@ -33,6 +36,37 @@ struct PthreadRwlockPrivate;
 struct PthreadRwlockattrPrivate;
 struct PthreadCondattrPrivate;
 struct PthreadCondPrivate;
+
+// Live-thread snapshot for crash diagnostics: who existed, what they were named,
+// and which host thread to inspect.
+struct PthreadDiagInfo {
+	int      unique_id    = 0;
+	std::string name;
+	uint64_t os_thread_id = 0;
+	uint64_t entry        = 0;
+	uint64_t stack_addr   = 0;
+	std::string waiting_cond;
+	std::string waiting_ef;
+};
+
+// Aggregated condvar activity: how many waits started on each condvar and how
+// many signals/broadcasts it ever received.
+struct CondDiagInfo {
+	std::string name;
+	uint64_t    waits   = 0;
+	uint64_t    signals = 0;
+};
+
+void PthreadSnapshotDiagnostics(std::vector<PthreadDiagInfo>& out);
+void PthreadDumpCondDiag(std::vector<CondDiagInfo>& out);
+
+// Event-flag wait annotation for the crash thread dump: marks the calling
+// guest thread as blocked in KernelWaitEventFlag on the given flag.
+void PthreadSetWaitingEventFlag(const void* ef, std::string key, uint64_t bits, uint32_t mode);
+void PthreadClearWaitingEventFlag(const void* ef);
+
+// Unique id of the calling guest thread, 0 on a non-guest host thread.
+int PthreadGetCurrentUniqueId();
 
 struct KernelTimespec {
 	int64_t tv_sec;
