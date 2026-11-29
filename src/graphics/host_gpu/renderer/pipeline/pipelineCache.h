@@ -27,6 +27,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -281,6 +282,19 @@ public:
 		bool                    speculated            = false;
 	};
 
+	// A compute pipeline created off the GPU thread (a worker's module-compile job, or the
+	// enqueue-time scan) and adopted on the GPU thread. Workers cannot touch the owner maps,
+	// so the result is published here and moved in by PrepareComputePipeline.
+	struct SpecCompute {
+		std::atomic<bool>       done {false};
+		vk::PipelineLayout      pipeline_layout       = nullptr;
+		vk::Pipeline            pipeline              = nullptr;
+		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
+		vk::ShaderStageFlags    push_stages           = {};
+		bool                    uses_push_descriptors = false;
+		bool                    uses_image_heap       = false;
+	};
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// The same derivation as GetGraphicsPrograms, over the register state alone. Prefetch
@@ -296,6 +310,11 @@ public:
 	// blocks, never suspends, and reads guest memory only to seed the same translation the
 	// execution path will use. A packet whose shader/state cannot be staged is ignored.
 	void PrefetchCompute(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo input_info);
+	// Posts the driver pipeline creation for an already-compiled compute module. The ring then
+	// finds the pipeline ready instead of halting on a several-second driver compile; several
+	// such creations run in parallel. priority is false for a pipeline chained from a module
+	// compile a dispatch is waiting on: it must not jump ahead of other queued module jobs.
+	void SpeculateComputePipeline(const ShaderModule& module, bool priority = true);
 	// Graphics counterpart: builds the draw's stages from the shadow register state and posts
 	// their module compiles on the speculative lane. `indirect_offsets`/`indirect_draw` mirror
 	// the draw's DrawRenderState; a state that disagrees with execution only seeds unused
@@ -348,6 +367,10 @@ private:
 		// the executing draw, so its materialized descriptors must never be bound as-is:
 		// the executing ring discards it and derives its own exact job instead.
 		std::atomic<bool> speculative   = false;
+		// A compute dispatch (prefetch scan or executing ring) is waiting for this module.
+		// The worker chains its driver pipeline creation as soon as the module exists, so the
+		// pipeline compile overlaps the ring's retry instead of following it serially.
+		std::atomic<bool> wants_compute_pipeline = false;
 		// 0 = queued, 1 = running on the worker, 2 = finished (done may still be false).
 		std::atomic<uint32_t> state     = 0;
 		// AsyncCompiler job id, so a retry can boost this exact job to the queue front.
@@ -386,6 +409,16 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	// True when the loaded .bin supplied usable entries. WarmUp writes the cache right away
+	// in the opposite case: the module store just rebuilt every pipeline, and a force-killed
+	// run must still leave them for the next run.
+	bool                          m_driver_cache_loaded = false;
+	// Async compile workers create driver pipelines into a private cache reused across all
+	// of that worker's jobs, so vkCreate*Pipelines never serializes on the shared cache.
+	// Only vkMergePipelineCaches at Save() brings them together (one entry per pipeline,
+	// unlike the per-job merges that grew the cache past a hundred megabytes).
+	std::mutex                                             m_worker_cache_mutex;
+	std::unordered_map<std::thread::id, vk::PipelineCache> m_worker_caches;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
@@ -394,6 +427,11 @@ private:
 	                   GraphicsPipelineKeyHash>
 	                                                             m_pending_graphics;
 	std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> m_pending_compute;
+	// Speculative compute pipelines in flight (guarded by m_spec_compute_mutex because a
+	// worker's module job posts them). m_compute_pipelines itself stays owner-thread-only.
+	std::mutex                                                     m_spec_compute_mutex;
+	std::unordered_map<uint64_t, std::shared_ptr<SpecCompute>>     m_spec_compute;
+	std::unordered_set<uint64_t>                                   m_spec_compute_posted;
 	// Posted module-compile jobs: the requesting ring suspends and retries until the
 	// slot completes, so the long translation and driver module creation run off the
 	// recording thread (see PendingModule).
@@ -433,6 +471,15 @@ private:
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
 	void WriteDriverCache() const;
+	// The calling async worker's persistent private driver cache (created on first use).
+	vk::PipelineCache WorkerPipelineCache();
+	// Called by an async job after creating a pipeline. At a bounded interval, merges this
+	// worker's private cache into the shared cache so a force-killed run (the harness always
+	// kills at the timeout) still persists most of its driver compiles for the next run.
+	void NoteWorkerPipelineCreated();
+	// Called after the async compiler is finished: merges every worker cache into the shared
+	// cache and releases them. Takes DriverCacheMutex for the merge only.
+	void MergeWorkerPipelineCaches();
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path);
@@ -445,7 +492,7 @@ private:
 	[[nodiscard]] ModuleMap MapModules() const;
 	// False when a stage id of the key is not in `modules`.
 	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                            const ModuleMap& modules);
+	                            const ModuleMap& modules, bool private_cache);
 };
 
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
@@ -462,12 +509,23 @@ std::mutex& DriverCacheMutex();
 // Count of module and pipeline compilations, watched by the stall watchdog: flips
 // continuing while this stays flat means the game's loading pipeline is stalled.
 [[nodiscard]] uint64_t PipelineCompileCount();
+// Dispatch/draw skips recorded because a program, module or pipeline was missing (budget
+// fallback, materialization or compile failure). Deep runs must keep this at zero: a skip
+// leaves the GPU-visible state a pass would have produced unproduced.
+[[nodiscard]] uint64_t PipelineSkipCount();
+void                    PipelineNoteSkip();
+// cache_is_shared: the caller passes the process-wide driver pipeline cache, whose host
+// access Vulkan requires to be externally synchronized. An asynchronous worker instead
+// passes its own scratch cache (false), so driver compilations run in parallel and one
+// slow shader cannot serialize every other pipeline creation. The scratch cache is private
+// to that creation and released with it (see MergeScratchPipelineCache).
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache driver_cache, bool cache_is_shared = true);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            bool cache_is_shared = true);
 
 } // namespace Libs::Graphics
 

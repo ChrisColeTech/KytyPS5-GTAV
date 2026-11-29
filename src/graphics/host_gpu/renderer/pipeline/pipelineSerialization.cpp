@@ -170,27 +170,51 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
 
 	const auto modules = MapModules();
+	// With no usable .bin every creation is a driver compile: run them on private per-thread
+	// caches (merged once below) so twelve workers compile concurrently instead of serializing
+	// on the shared cache. With a loaded .bin the creations are cheap cache hits and keeping
+	// them on the shared cache avoids copying the multi-megabyte blob into every worker.
+	const bool parallel_warmup = !m_driver_cache_loaded;
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node] {
-			CreateGraphicsPipeline(node.second, node.first, modules);
+		jobs.emplace_back([this, &modules, &node, parallel_warmup] {
+			CreateGraphicsPipeline(node.second, node.first, modules, parallel_warmup);
 		});
 	}
 	// A compute pipeline depends only on its module.
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
+			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id],
+			                   parallel_warmup] {
+				CreatePipelineInternal(m_graphics, pipeline, *module,
+				                       parallel_warmup ? WorkerPipelineCache() : m_driver_cache,
+				                       !parallel_warmup);
 			});
 		}
 	}
 	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	if (parallel_warmup) {
+		MergeWorkerPipelineCaches();
+	}
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
 	if (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty()) {
-		CheckpointDriverCache();
+		if (!m_driver_cache_loaded) {
+			// The module store just rebuilt every pipeline and there was no usable .bin.
+			// Persist that work immediately: a run that is force-killed during loading (the
+			// normal end of a bring-up run) would otherwise lose all of it, and each later
+			// run would pay the driver compile again.
+			m_driver_cache_dirty     = false;
+			m_next_driver_cache_save = std::chrono::steady_clock::now() + std::chrono::minutes {1};
+			WriteDriverCache();
+			if (m_driver_cache != nullptr) {
+				m_driver_cache_loaded = true;
+			}
+		} else {
+			CheckpointDriverCache();
+		}
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: loaded {} programs, {} modules, {} pipelines in {} ms\n",
@@ -317,7 +341,7 @@ PipelineCache::ModuleMap PipelineCache::MapModules() const {
 }
 
 bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                           const ModuleMap& modules) {
+                                           const ModuleMap& modules, bool private_cache) {
 	std::array<const ShaderModule*, 4> stages {};
 	for (size_t i = 0; i < stages.size(); i++) {
 		const auto found = modules.find(key.stage_ids[i]);
@@ -326,7 +350,8 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		}
 		stages[i] = found->second;
 	}
-	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	CreatePipelineInternal(m_graphics, pipeline, key, stages,
+	                       private_cache ? WorkerPipelineCache() : m_driver_cache, !private_cache);
 	return true;
 }
 

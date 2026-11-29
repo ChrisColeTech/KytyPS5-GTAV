@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/agc.h"
+#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -2521,8 +2522,31 @@ void CommandProcessor::PrefetchScan(std::span<const uint32_t> commands, int dept
 				off += len;
 				continue;
 			case Pm4::IT_DISPATCH_INDIRECT: {
-				// The direct packet carries the shader's groups; an indirect dispatch's
-				// record may not be written yet at enqueue time, so it is only state-walked.
+				// The pipeline and shader module do not depend on the record: only a shader
+				// that reads the dispatch extent does. Use the record's counts when it is
+				// already readable (the usual case for a batch submitted after its producer),
+				// otherwise a single group. Without this the scan posted nothing for an
+				// indirect compute batch, so the ring compiled every first-use pipeline
+				// inline, serially, and froze the GPU thread for minutes.
+				uint64_t args_addr = 0;
+				uint32_t mode      = 0;
+				if (len >= 3u) {
+					args_addr = buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u);
+					mode      = buffer[2];
+				} else if (len >= 2u) {
+					args_addr = m_dispatch_indirect_args_base_addr + buffer[0];
+					mode      = buffer[1];
+				}
+				uint32_t groups[3] = {1u, 1u, 1u};
+				if (args_addr != 0) {
+					uint32_t args[3] {};
+					if (Libs::LibKernel::Memory::TryReadBufferBacking(args_addr, args, sizeof(args))) {
+						for (uint32_t axis = 0; axis < 3u; axis++) {
+							groups[axis] = std::max(args[axis], 1u);
+						}
+					}
+				}
+				PrefetchDispatch(groups[0], groups[1], groups[2], mode);
 				off += len;
 				continue;
 			}
@@ -2612,6 +2636,22 @@ void CommandProcessor::PrefetchScan(std::span<const uint32_t> commands, int dept
 		if (!delegate) {
 			off += len;
 			continue;
+		}
+		// AGC packs FLIP, WAIT_FLIP_DONE and RESET_QUEUE into SQ_THREAD_TRACE_USERDATA_2.
+		// Those are immediate side effects on the real command processor (Flip even defers
+		// work on the shared scheduler), not state the scan may replay: doing so here drove
+		// the real scheduler while no recording buffer was active. Other internal-data
+		// packets are likewise execution-only.
+		if ((opcode == Pm4::IT_SET_UCONFIG_REG || opcode == Pm4::IT_SET_UCONFIG_REG_INDEX) &&
+		    (KYTY_PM4_R(header) == 1u || IsAsyncComputeQueue()) && len >= 2u &&
+		    buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+			const auto tag = buffer[1] & 0xff000000u;
+			if (tag == Pm4::USERDATA_TAG_FLIP || tag == Pm4::USERDATA_TAG_WAIT_FLIP_DONE ||
+			    tag == Pm4::USERDATA_TAG_RESET_QUEUE ||
+			    Agc::AgcIsInternalDataPacket(header, buffer)) {
+				off += len;
+				continue;
+			}
 		}
 		const auto consumed = g_cp_op_func[opcode](*this, header, buffer, remaining, total) + 1;
 		if (consumed == 0 || consumed > remaining) {

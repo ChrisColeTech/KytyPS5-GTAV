@@ -80,6 +80,10 @@ struct ShaderWorkgroupInputInfo {
 	uint32_t scratch_size_dwords = 0;
 	uint32_t host_subgroup_size  = 64;
 	uint32_t wave_size           = 64;
+	// Emit one 32-lane SPIR-V program instead of the two-halved wave64 emulation. Only safe
+	// when the shader never observes a wave-wide cross-lane result; the emitter re-checks the
+	// compiled ShaderInfo before choosing the lane count.
+	bool     wave64_single_lane  = false;
 };
 
 struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {

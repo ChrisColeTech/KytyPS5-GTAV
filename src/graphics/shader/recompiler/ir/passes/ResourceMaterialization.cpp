@@ -12,6 +12,8 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
@@ -336,8 +338,7 @@ bool CanReadIndexedSelector(const ShaderBufferResource& material, uint32_t offse
 }
 
 bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
-                           const SrtRuntime& runtime, uint32_t& count) {
-	count = UINT32_MAX;
+                           const SrtRuntime& runtime, uint32_t& count) {	count = UINT32_MAX;
 	if (indirect.workgroup_axis != UINT32_MAX) {
 		if (runtime.workgroup_counts.size() != 3u || indirect.workgroup_axis >= 3u) return false;
 		count = std::ranges::find(runtime.workgroup_counts, 0u) != runtime.workgroup_counts.end()
@@ -348,6 +349,20 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 	if (!WalkedValue(program, indirect.key_count, bound)) return false;
 	count = indirect.signed_count && std::bit_cast<int32_t>(bound) < 0 ? 0u : std::min(count, bound);
 	return true;
+}
+
+// KYTY_INDIRECT_EMPTY_FALLBACK (default on): an indirect descriptor whose selector keys cannot
+// be resolved is treated as an empty selection instead of failing the dispatch. The selector
+// table is guest memory that a GPU producer may not have written yet when the host materializes
+// this dispatch; skipping the dispatch also drops the release packet it would have carried,
+// deadlocking every async queue waiting on it. Empty children read as out-of-bounds zeros, the
+// same as a genuinely empty table, and the dispatch still runs and releases its dependencies.
+bool IndirectEmptyFallbackEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_INDIRECT_EMPTY_FALLBACK");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
 }
 
 bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
@@ -954,8 +969,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan& program, uint32_t source_
 			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u)
 				return failed("selector mask with descriptor table");
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys))
-					return failed("selector key resolution");
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) {
+					if (!IndirectEmptyFallbackEnabled()) {
+						return failed("selector key resolution");
+					}
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+						std::fprintf(stderr,
+						             "!!! indirect selector unresolved; empty selection "
+						             "(resource=%u source=%u)\n",
+						             resource_index, source_index);
+					}
+					keys.clear();
+				}
 				selector_keys->resolved = true;
 			}
 		}

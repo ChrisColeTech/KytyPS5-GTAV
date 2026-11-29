@@ -6,7 +6,13 @@
 #include "graphics/host_gpu/renderer/gpuWorkTrace.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <optional>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -285,6 +291,24 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 }
 
 void CommandScheduler::CheckActive() const {
+	if (!Active()) {
+		std::printf("--- !Active scheduler=%p tick=%llu ---\n", static_cast<const void*>(this),
+		            static_cast<unsigned long long>(CurrentTick()));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		void*    frames[32] {};
+		const auto count =
+		    RtlCaptureStackBackTrace(1, static_cast<DWORD>(std::size(frames)), frames, nullptr);
+		const auto base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+		for (uint32_t i = 0; i < count; i++) {
+			const auto address = reinterpret_cast<uint64_t>(frames[i]);
+			if (address >= 0x100000000ull) {
+				std::printf("  ret_emu+0x%llx\n",
+				            static_cast<unsigned long long>(address - base));
+			}
+		}
+#endif
+		std::fflush(stdout);
+	}
 	EXIT_IF(!Active());
 }
 

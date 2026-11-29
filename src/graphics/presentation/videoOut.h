@@ -48,6 +48,10 @@ private:
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
 void                          VideoOutShutdown();
+// Stall-watchdog diagnostics: one line naming the presentation cadence (vblanks, presented
+// flips, guest flip requests/completions/event deliveries, age of the last present), so a
+// GPU/loading stall shows whether the flip clock is still ticking or which side stopped.
+std::string                   VideoOutPresentationStatsString();
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);

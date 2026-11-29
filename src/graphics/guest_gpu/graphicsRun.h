@@ -24,6 +24,8 @@ class RenderContext;
 // Suspends the PM4 ring executing on the calling thread (see graphicsRun.cpp); false
 // when no ring is executing there.
 bool SuspendCurrentPm4();
+// True while that ring belongs to an async compute queue (no flip of its own).
+bool CurrentPm4IsAsyncCompute();
 
 class GuestGpu final {
 public:

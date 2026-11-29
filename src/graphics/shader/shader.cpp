@@ -542,6 +542,11 @@ void BuildStageStaticKey(const ShaderComputeInputInfo& info, std::vector<uint32_
 	key.push_back(info.workgroup_register);
 	key.push_back(info.wave_size | (static_cast<uint32_t>(info.float_mode) << 8u));
 	key.push_back(info.host_subgroup_size);
+	// Appended only for the variant, so a two-lane key keeps the historical layout and shared
+	// stores from before single-lane emission remain valid.
+	if (info.wave64_single_lane) {
+		key.push_back(0x57414c31u); // "WAL1"
+	}
 	key.push_back(info.thread_ids_num);
 	key.push_back(info.lds_size_dwords);
 	key.push_back(info.scratch_size_dwords);

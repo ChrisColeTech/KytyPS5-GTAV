@@ -51,6 +51,8 @@ bool SuspendCurrentPm4();
 // dispatch is skipped for this frame (its compile job keeps running) and the frame's
 // tail (gate releases and flip) executes.
 bool Pm4AsyncBudgetExhausted();
+// graphicsRun.cpp: the ring is on an async compute queue, which has no flip to finish.
+bool CurrentPm4IsAsyncCompute();
 // graphicsRun.cpp: withdraws the suspension requested by SuspendCurrentPm4.
 void CancelCurrentPm4Suspend();
 } // namespace Libs::Graphics
@@ -63,12 +65,127 @@ std::mutex& DriverCacheMutex() {
 	return mutex;
 }
 
+// A private pipeline cache for one asynchronous creation, so vkCreate*Pipelines does not
+// touch the process-wide cache (whose host access must be serialized) and several driver
+// shader compilations can run at once.
+vk::PipelineCache CreateScratchPipelineCache(GraphicContext& graphics) {
+	vk::PipelineCacheCreateInfo info {};
+	vk::PipelineCache           cache {};
+	if (graphics.device.createPipelineCache(&info, nullptr, &cache) != vk::Result::eSuccess) {
+		return {};
+	}
+	return cache;
+}
+
+// The calling worker's cache: created on first use and kept for every later job on that
+// thread. PipelineCache::Save merges them into the shared cache, so a warm run reuses the
+// driver's SASS instead of paying the multi-second compile again. Keeping the caches apart
+// while workers run is what lets the driver compile several shaders concurrently.
+vk::PipelineCache PipelineCache::WorkerPipelineCache() {
+	const auto      id = std::this_thread::get_id();
+	std::scoped_lock lock(m_worker_cache_mutex);
+	if (const auto found = m_worker_caches.find(id); found != m_worker_caches.end()) {
+		return found->second;
+	}
+	const auto cache = CreateScratchPipelineCache(m_graphics);
+	m_worker_caches.emplace(id, cache);
+	return cache;
+}
+
+void PipelineCache::MergeWorkerPipelineCaches() {
+	std::vector<vk::PipelineCache> caches;
+	{
+		std::scoped_lock lock(m_worker_cache_mutex);
+		for (const auto& cache: m_worker_caches | std::views::values) {
+			if (cache != nullptr) {
+				caches.push_back(cache);
+			}
+		}
+	}
+	if (m_driver_cache != nullptr && !caches.empty()) {
+		// The shared cache is read by the store thread and by main-thread creations; the
+		// async compiler has finished (see Save), so this is the only other user.
+		const std::scoped_lock lock(DriverCacheMutex());
+		const auto result = m_graphics.device.mergePipelineCaches(
+		    m_driver_cache, static_cast<uint32_t>(caches.size()), caches.data());
+		LOGF("Vulkan pipeline cache: merged %zu worker caches (%s)\n", caches.size(),
+		     vk::to_string(result).c_str());
+		m_driver_cache_dirty = true;
+	}
+	std::scoped_lock lock(m_worker_cache_mutex);
+	for (const auto& cache: m_worker_caches | std::views::values) {
+		if (cache != nullptr) {
+			m_graphics.device.destroyPipelineCache(cache, nullptr);
+		}
+	}
+	m_worker_caches.clear();
+}
+
+namespace {
+thread_local bool     t_worker_cache_dirty    = false;
+thread_local uint64_t t_worker_cache_merge_ns = 0;
+// Bounded so the storm's compilations are persisted on the harness's minute cadence without
+// putting a merge on the shared lock for every pipeline.
+constexpr uint64_t WorkerCacheMergeIntervalNs = 10'000'000'000ull;
+
+bool WorkerCacheCheckpointEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WORKER_CACHE_CHECKPOINT");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
+}
+} // namespace
+
+void PipelineCache::NoteWorkerPipelineCreated() {
+	t_worker_cache_dirty = true;
+	if (!WorkerCacheCheckpointEnabled()) {
+		return;
+	}
+	const auto now = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(
+	        std::chrono::steady_clock::now().time_since_epoch())
+	        .count());
+	if (t_worker_cache_merge_ns != 0 && now - t_worker_cache_merge_ns < WorkerCacheMergeIntervalNs) {
+		return;
+	}
+	t_worker_cache_merge_ns = now;
+	t_worker_cache_dirty    = false;
+	vk::PipelineCache mine  = nullptr;
+	{
+		std::scoped_lock lock(m_worker_cache_mutex);
+		if (const auto found = m_worker_caches.find(std::this_thread::get_id());
+		    found != m_worker_caches.end()) {
+			mine = found->second;
+		}
+	}
+	if (mine != nullptr && m_driver_cache != nullptr) {
+		// This thread owns the cache and is between jobs; the shared cache only needs its
+		// own lock. vkMergePipelineCaches deduplicates by pipeline, so repeating a merge
+		// does not grow the data beyond the unique compiled pipelines.
+		{
+			const std::scoped_lock lock(DriverCacheMutex());
+			(void)m_graphics.device.mergePipelineCaches(m_driver_cache, 1, &mine);
+		}
+		CheckpointDriverCache();
+	}
+}
+
 namespace {
 std::atomic<uint64_t> g_compile_count {0};
+std::atomic<uint64_t> g_dispatch_skips {0};
 }
 
 uint64_t PipelineCompileCount() {
 	return g_compile_count.load(std::memory_order_relaxed);
+}
+
+uint64_t PipelineSkipCount() {
+	return g_dispatch_skips.load(std::memory_order_relaxed);
+}
+
+void PipelineNoteSkip() {
+	g_dispatch_skips.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics
@@ -84,6 +201,59 @@ uint64_t SteadyNowNs() {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(
 	        std::chrono::steady_clock::now().time_since_epoch())
 	    .count());
+}
+
+// Ceiling for the inline dependency wait below, in milliseconds (KYTY_ASYNC_INLINE_MS,
+// 0 disables the wait). The wait keeps a budget-expired draw/dispatch from executing
+// with its module or pipeline missing: the producer's GPU-visible writes then never
+// happen, and a later pass walks the stale or cyclic data (the f372... compute TDR).
+// It is bounded only so a job that is somehow wedged cannot hang the ring outright.
+uint64_t AsyncInlineWaitNs() {
+	static const uint64_t ns = [] {
+		const char* text = std::getenv("KYTY_ASYNC_INLINE_MS");
+		const auto  ms   = text != nullptr ? std::strtoull(text, nullptr, 10) : 30000ull;
+		return ms * 1000000ull;
+	}();
+	return ns;
+}
+
+// Waits for one already-posted dependency on the ring's own thread once the per-submission
+// async budget has expired. The job is execution-time work a worker will pick up (callers
+// boost it first), and worker-side guest reads deliberately bypass the GPU dirty-readback
+// path, so waiting here cannot need this thread to make progress. False when the bounded
+// wait expires (the caller then falls back to the old skip, with a loud log).
+bool AwaitDependencyDone(const std::atomic<bool>& done, uint64_t hash, const char* kind) {
+	const auto cap_ns = AsyncInlineWaitNs();
+	if (cap_ns == 0) {
+		return done.load(std::memory_order_acquire);
+	}
+	const auto deadline = SteadyNowNs() + cap_ns;
+	while (!done.load(std::memory_order_acquire)) {
+		if (SteadyNowNs() >= deadline) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+				LOGF("!!! async %s wait exceeded inline budget: id=0x%016llx; the frame is "
+				     "advancing without it (KYTY_ASYNC_INLINE_MS)\n",
+				     kind, static_cast<unsigned long long>(hash));
+			}
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return true;
+}
+
+
+// KYTY_WAVE64_SINGLE=0 keeps the original two-halved wave64 emulation. Default on: a wave64
+// compute shader with no wave-wide cross-lane operation is emitted as one 32-lane program,
+// which halves the SPIR-V and the driver compile time. The emitter re-checks the compiled
+// ShaderInfo and keeps the two-lane path for any shader that observes the full wave.
+bool Wave64SingleLaneRequested() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WAVE64_SINGLE");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return enabled;
 }
 
 // KYTY_NO_PIPELINE_CACHE_SAVE: writes a multi-hundred-MB vkGetPipelineCacheData, which
@@ -354,6 +524,32 @@ static std::string SpecDiff(const ShaderRecompiler::IR::ResourceSpecialization& 
 	return "equal";
 }
 
+static std::string SpecFingerprint(const ShaderRecompiler::IR::ResourceSpecialization& s) {
+	std::string out;
+	for (size_t i = 0; i < s.buffers.size(); i++) {
+		const auto& b = s.buffers[i];
+		out += fmt::format(" b{}[s={:x},f={},w={:x},oob={},se={},ir={:x},mo={},it={}]", i,
+		                   b.packed_stride, static_cast<int>(b.descriptor_format),
+		                   b.descriptor_swizzle, b.zero_stride_oob, b.scalar_empty,
+		                   b.indirect_root, b.indirect_mapping_offset, b.indirect_search_iterations);
+	}
+	for (size_t i = 0; i < s.images.size(); i++) {
+		const auto& m = s.images[i];
+		out += fmt::format(" i{}[nc={},d={},mip={},cf={},sw={:x},srgb={},ir={:x},mo={},it={},"
+		                   "cube={},sd={},fm={},h={}]",
+		                   i, static_cast<int>(m.numeric_class), static_cast<int>(m.dimension),
+		                   m.mip_count, static_cast<int>(m.conversion_format), m.shader_swizzle,
+		                   static_cast<int>(m.srgb_decode), m.indirect_root, m.indirect_mapping_offset,
+		                   m.indirect_search_iterations, m.cube, m.skip_degamma, m.fmask, m.heap);
+	}
+	for (size_t i = 0; i < s.samplers.size(); i++) {
+		const auto& p = s.samplers[i];
+		out += fmt::format(" p{}[ir={:x},mo={},it={}]", i, p.indirect_root,
+		                   p.indirect_mapping_offset, p.indirect_search_iterations);
+	}
+	return out;
+}
+
 static void AsyncTraceSkip(const char* what, uint64_t id) {
 	if (!AsyncWaitTraceEnabled()) {
 		return;
@@ -618,20 +814,67 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	                                                specialization)) {
 		PipelineCacheLog("!!! SHADER DISPATCH SKIP (resource materialization failed); rendering "
 		                 "is incomplete");
+		PipelineNoteSkip();
 		skip_dispatch = true;
 		return nullptr;
 	}
+	// Cache friendly: most programs resolve one module per specialization. Callable programs are
+	// different: the guest dispatches the same function code with descriptors that the host
+	// materializes from guest memory the GPU may be rewriting, so the "specialization" drifts
+	// through hundreds of values (parts of it are float payload, not descriptor fields). Each
+	// drift is a byte-distinct module and a multi-second driver compile. Bound the number of
+	// variants kept per function code and reuse the first one after that: the first
+	// materialization is the valid descriptor (the drifting ones are not), and the binding still
+	// uses the draw's freshly materialized snapshot.
+	static const size_t callable_variant_cap = [] {
+		const char* text = std::getenv("KYTY_CALLABLE_VARIANTS");
+		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {8};
+	}();
+	// Non-callable programs churn too: a GPU-written descriptor table makes the materialized
+	// specialization drift per dispatch for generic shaders. The first materialization is the
+	// valid one; bound the kept variants and reuse it beyond the cap.
+	static const size_t program_variant_cap = [] {
+		const char* text = std::getenv("KYTY_SPEC_VARIANTS");
+		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {32};
+	}();
+	const auto  current_fc = [&] {
+		if constexpr (HasCalls) {
+			return FunctionCode();
+		} else {
+			return std::span<const uint32_t> {};
+		}
+	}();
+	size_t      same    = 0;
+	ShaderModule* fallback = nullptr;
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
-		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
-		    candidate.specialization != specialization) {
+		    push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage)) {
 			continue;
 		}
 		if constexpr (HasCalls) {
-			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+			if (!std::ranges::equal(candidate.function_code, current_fc)) continue;
 		}
-		return &candidate;
+		same++;
+		if (fallback == nullptr) fallback = &candidate;
+		if (candidate.specialization == specialization) {
+			return &candidate;
+		}
+	}
+	const size_t variant_cap = HasCalls ? callable_variant_cap : program_variant_cap;
+	if (fallback != nullptr && same >= variant_cap) {
+		static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
+		if (progkey_stats) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+				std::fprintf(stderr,
+				             "FindModule<%d> variant-cap i=%zu same=%zu cap=%zu diff=%s\n",
+				             HasCalls ? 1 : 0,
+				             static_cast<size_t>(fallback - modules.data()), same, variant_cap,
+				             SpecDiff(fallback->specialization, specialization).c_str());
+			}
+		}
+		return fallback;
 	}
 	if constexpr (HasCalls) {
 		static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
@@ -639,18 +882,21 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
 				const auto fc = FunctionCode();
+				const auto cur_hash = XXH3_64bits(fc.data(), fc.size_bytes());
 				for (size_t i = 0; i < modules.size() && i < 4; i++) {
 					auto& m = modules[i];
+					const auto fn_hash =
+					    XXH3_64bits(m.function_code.data(), m.function_code.size() * sizeof(uint32_t));
 					std::fprintf(stderr,
 					             "FindModule<true> miss i=%zu win_eq=%d spec_eq=%d fc_eq=%d "
-					             "fc_n=%zu mn=%zu diff=%s\n",
+					             "fc_hash=0x%016llx mn_hash=0x%016llx fc_n=%zu mn=%zu diff=%s\n",
 					             i,
 					             m.info.bindings.push_data_start_dword ==
 					                 push_data.StartFor(m.info.bindings.ShaderDataDwords(),
 					                                    m.info.stage),
 					             m.specialization == specialization,
-					             std::ranges::equal(m.function_code, fc), fc.size(),
-					             m.function_code.size(),
+					             std::ranges::equal(m.function_code, fc), cur_hash, fn_hash,
+					             fc.size(), m.function_code.size(),
 					             SpecDiff(m.specialization, specialization).c_str());
 				}
 			}
@@ -677,6 +923,65 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
                                            ShaderRecompiler::IR::PushData::Window push_data) {
+	// The same inputs give the same module id across runs.
+	const auto function_code = program.FunctionCode();
+	static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
+	if (progkey_stats &&
+	    (key.hash == 0xa2c2ef490b824ac3ull || key.hash == 0xd53e1aa139f3cbe3ull ||
+	     key.hash == 0x5dec0a37aba3958cull)) {
+		static std::mutex                             dump_mutex;
+		static std::unordered_map<uint64_t, uint32_t> dump_seen;
+		std::scoped_lock                              dump_lock(dump_mutex);
+		if (dump_seen[key.hash]++ < 24) {
+			std::string addrs;
+			if (program.call_source != nullptr) {
+				for (const auto& call: program.call_source->calls) {
+					addrs += fmt::format(" {:#x}", call.address);
+				}
+			}
+			std::string raw;
+			for (size_t bi = 0; bi < program.resources.buffers.size() && bi < 6; bi++) {
+				const auto& d = program.resources.buffers[bi].dwords;
+				raw += fmt::format(" r{}[{:08x} {:08x} {:08x} {:08x} n={}]", bi, d[0], d[1], d[2],
+				                   d[3], program.resources.buffers[bi].dword_count);
+			}
+			std::fprintf(stderr,
+			             "SPECDUMP hash=0x%016llx modules=%zu fc_hash=0x%016llx fc_n=%zu "
+			             "has_calls=%d addr=%s%s%s\n",
+			             static_cast<unsigned long long>(key.hash), program.modules.size(),
+			             static_cast<unsigned long long>(
+			                 XXH3_64bits(function_code.data(), function_code.size_bytes())),
+			             function_code.size(), program.call_source != nullptr ? 1 : 0, addrs.c_str(),
+			             SpecFingerprint(program.specialization).c_str(), raw.c_str());
+		}
+	}
+	// Item A: content dedupe. FindModule is supposed to have returned an existing module whose
+	// (function_code, specialization, push data window) match, but a call-source program can
+	// miss it; never append a byte-identical duplicate (each one is a multi-second driver
+	// compile). This check uses the same fields as FindModule, so a hit here also proves the
+	// earlier search's comparison diverged.
+	for (auto& candidate: program.modules) {
+		const auto& layout = candidate.info.bindings;
+		if (layout.push_data_start_dword !=
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
+		    candidate.specialization != program.specialization ||
+		    candidate.function_code.size() != function_code.size() ||
+		    !std::ranges::equal(candidate.function_code, function_code)) {
+			continue;
+		}
+		if (progkey_stats) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 256) {
+				PipelineCacheLog("PROGKEY exact-dup: hash=0x{:016x} modules={} fc_hash=0x{:016x} "
+				     "fc_n={} id=0x{:016x}",
+				     static_cast<unsigned long long>(key.hash), program.modules.size(),
+				     static_cast<unsigned long long>(
+				         XXH3_64bits(function_code.data(), function_code.size_bytes())),
+				     function_code.size(), static_cast<unsigned long long>(candidate.id));
+			}
+		}
+		return candidate;
+	}
 	g_compile_count.fetch_add(1, std::memory_order_relaxed);
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
@@ -690,9 +995,6 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		info.subgroup_size = std::min(info.wave_size, workgroup->host_subgroup_size);
 	}
 
-	// The same inputs give the same module id across runs.
-	const auto function_code = program.FunctionCode();
-	static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
 	if (progkey_stats && program.call_source != nullptr) {
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1, std::memory_order_relaxed) < 4000) {
@@ -728,7 +1030,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		if (churn.total % 200 == 0) {
 			for (const auto& [hash, compiles]: churn.compiles) {
 				if (compiles < 32) continue;
-				LOGF("PROGKEY churn: hash=0x%016llx compiles=%u unique_signatures=%zu\n",
+				PipelineCacheLog("PROGKEY churn: hash=0x{:016x} compiles={} unique_signatures={}",
 				     static_cast<unsigned long long>(hash), compiles,
 				     churn.signatures[hash].size());
 			}
@@ -739,6 +1041,26 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                            info.bindings.push_data_start_dword, program.specialization);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	if (progkey_stats && program.call_source != nullptr) {
+		// Compiles versus byte-distinct modules (the id covers specialization and function
+		// code). unique_ids == compiles means every compile was genuine content; a gap means
+		// the same module was appended again.
+		struct IdStats {
+			std::mutex                                                     mutex;
+			std::unordered_map<uint64_t, std::unordered_set<uint64_t>>     ids;
+			std::unordered_map<uint64_t, uint32_t>                         compiles;
+		};
+		static IdStats    id_stats;
+		std::scoped_lock  lock(id_stats.mutex);
+		auto&             ids = id_stats.ids[key.hash];
+		ids.insert(id);
+		const auto compiles = ++id_stats.compiles[key.hash];
+		if (compiles % 40 == 0) {
+			PipelineCacheLog("PROGKEY ids: hash=0x{:016x} compiles={} unique_ids={} modules={}",
+			     static_cast<unsigned long long>(key.hash), compiles, ids.size(),
+			     program.modules.size());
+		}
+	}
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
@@ -773,7 +1095,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	} else if (key.stage == ShaderType::Mesh) {
 		module.mesh_task = options.input_info.vertex->indirect_draw;
 	}
-	// Programs with GPU-selected calls depend on their callees' current code.
+	// Callable modules are not stored yet: reusing one on a warm run needs rebuilding the live
+	// call source (whose user-data query can abort on some shaders, see ShaderCalls.cpp), which
+	// is unsafe until that path is fixed. They are recompiled once per run instead.
 	if (program.call_source == nullptr) {
 		StoreModule(key, program, module, result.spirv);
 	}
@@ -936,10 +1260,26 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					}
 				}
 				if (Pm4AsyncBudgetExhausted()) {
+					if (CurrentPm4IsAsyncCompute()) {
+						// An async compute submission has no flip to finish: keep it
+						// suspended and retried, so the graphics queue keeps presenting
+						// while the module and pipeline compile.
+						AsyncTraceSkip("module-async-suspend", m_lookup_key.hash);
+						m_last_module_pending = true;
+						return nullptr;
+					}
+					// Old path: cancel and run the dispatch with no module (a skip). The
+					// producer then never runs and later passes read stale data. Wait for
+					// this exact job instead; fall through to the retry below.
 					CancelCurrentPm4Suspend();
-					AsyncTraceSkip("module-wait", m_lookup_key.hash);
-					m_last_module_pending = true;
-					return nullptr;
+					m_async_compiler.Boost(slot.job_id.load(std::memory_order_acquire));
+					AsyncTraceSkip("module-inline-wait", m_lookup_key.hash);
+					if (!AwaitDependencyDone(slot.done, m_lookup_key.hash, "module")) {
+						PipelineNoteSkip();
+						AsyncTraceSkip("module-wait", m_lookup_key.hash);
+						m_last_module_pending = true;
+						return nullptr;
+					}
 				}
 				PipelineTraceModule("pending-suspend", m_lookup_key.hash);
 				if (AsyncWaitTraceEnabled() && AsyncTraceDue()) {
@@ -971,7 +1311,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		                   static_cast<int>(failed) | (static_cast<int>(needs_runtime) << 1));
 		m_pending_modules.erase(pending_module);
 		if (failed) {
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			PipelineNoteSkip();
+		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
 		if (!needs_runtime) {
@@ -1045,6 +1386,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			auto slot = std::make_shared<PendingModule>();
 			slot->speculative.store(prefetch, std::memory_order_relaxed);
+			slot->wants_compute_pipeline.store(key.stage == ShaderType::Compute,
+			                              std::memory_order_relaxed);
 			m_pending_modules.emplace(key, slot);
 			PipelineTraceModule("post", key.hash);
 			if (AsyncWaitTraceEnabled()) {
@@ -1104,8 +1447,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 							    key.hash);
 							slot->failed.store(true, std::memory_order_release);
 						} else {
-							(void)CompileModule(slot->program, key, options,
-							                    std::move(translated), push_data);
+							auto& module = CompileModule(slot->program, key, options,
+							                              std::move(translated), push_data);
+							if (slot->wants_compute_pipeline.load(std::memory_order_relaxed)) {
+								// Chain the driver pipeline now: the ring retries this dispatch for the
+								// module and would otherwise wait for the pipeline serially after that.
+								SpeculateComputePipeline(module, false);
+							}
 						}
 					}
 			} catch (const std::exception& e) {
@@ -1133,8 +1481,22 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			                   std::memory_order_release);
 			m_last_module_pending = true;
 			if (!prefetch && Pm4AsyncBudgetExhausted()) {
+				if (CurrentPm4IsAsyncCompute()) {
+					AsyncTraceSkip("module-post-async-suspend", key.hash);
+					m_async_compiler.Boost(slot->job_id.load(std::memory_order_acquire));
+					return nullptr;
+				}
+				// Same rule as module-wait: wait for the job this packet posted and retry
+				// the walk with its result, rather than executing without its module.
 				CancelCurrentPm4Suspend();
-				AsyncTraceSkip("module-post", key.hash);
+				m_async_compiler.Boost(slot->job_id.load(std::memory_order_acquire));
+				AsyncTraceSkip("module-post-inline-wait", key.hash);
+				if (!AwaitDependencyDone(slot->done, key.hash, "module")) {
+					PipelineNoteSkip();
+					AsyncTraceSkip("module-post", key.hash);
+					return nullptr;
+				}
+				return GetProgram(params, input_info, push_data);
 			}
 			return nullptr;
 		}
@@ -1149,7 +1511,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			PipelineNoteSkip();
+		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
 	}
@@ -1175,10 +1538,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	if (tracking_failed) {
 		if (entry == m_program_cache.end()) {
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			PipelineNoteSkip();
+		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 		} else {
 			entry->second.skip_dispatch = true;
 		}
+		PipelineNoteSkip();
 		return nullptr;
 	}
 	if (entry == m_program_cache.end()) {
@@ -1204,7 +1569,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}
-		if (entry->second.skip_dispatch) return nullptr;
+		if (entry->second.skip_dispatch) {
+			PipelineNoteSkip();
+			return nullptr;
+		}
 		static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
 		if (progkey_stats) {
 			auto& prog = entry->second;
@@ -1355,6 +1723,7 @@ void PipelineCache::InitializeDriverCache() {
 		return;
 	}
 	if (!initial_data.empty()) {
+		m_driver_cache_loaded = true;
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
 	} else {
@@ -1383,6 +1752,9 @@ void PipelineCache::CheckpointDriverCache() {
 
 void PipelineCache::Save() {
 	m_store.Finish();
+	// The async compiler is finished by the caller (see ~PipelineCache): every pipeline a
+	// worker created lives in its private cache until here, then becomes part of the .bin.
+	MergeWorkerPipelineCaches();
 	DumpCacheStats();
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;
@@ -1774,6 +2146,9 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	    m_graphics.compute_subgroup_size_control_enabled && m_graphics.min_subgroup_size <= 32u) {
 		input_info.host_subgroup_size = 32u;
 	}
+	input_info.wave64_single_lane =
+	    Wave64SingleLaneRequested() && input_info.wave_size == 64u && threads != 0 &&
+	    threads <= limits.maxComputeWorkGroupInvocations;
 	input_info.lds_storage = input_info.lds_size_dwords * 4u > limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
 	const auto* module = GetProgram(params, input_info, push_data);
@@ -1801,11 +2176,60 @@ void PipelineCache::PrefetchCompute(const HW::ComputeShaderInfo& regs,
 	    m_graphics.compute_subgroup_size_control_enabled && m_graphics.min_subgroup_size <= 32u) {
 		input_info.host_subgroup_size = 32u;
 	}
+	input_info.wave64_single_lane =
+	    Wave64SingleLaneRequested() && input_info.wave_size == 64u && threads != 0 &&
+	    threads <= limits.maxComputeWorkGroupInvocations;
 	input_info.lds_storage = input_info.lds_size_dwords * 4u > limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
 	m_prefetching = true;
-	(void)GetProgram(params, input_info, push_data);
+	const auto* module = GetProgram(params, input_info, push_data);
 	m_prefetching = false;
+	if (module != nullptr) {
+		SpeculateComputePipeline(*module);
+	}
+}
+
+void PipelineCache::SpeculateComputePipeline(const ShaderModule& module, bool priority) {
+	const auto module_id = module.id;
+	std::shared_ptr<SpecCompute> spec;
+	{
+		std::scoped_lock lock(m_spec_compute_mutex);
+		if (!m_spec_compute_posted.insert(module_id).second) {
+			return;
+		}
+		spec = std::make_shared<SpecCompute>();
+		m_spec_compute.emplace(module_id, spec);
+	}
+	ShaderModule snapshot = module;
+	PipelineTracePost("compute-spec", nullptr);
+	Common::UniqueFunction<void> job =
+	    [graphics = &m_graphics, module = std::move(snapshot), spec, this]() mutable {
+		    PipelineTraceRun("compute-spec", nullptr);
+		    Pipeline result;
+		    CreatePipelineInternal(*graphics, result, module, WorkerPipelineCache(), false);
+		    NoteWorkerPipelineCreated();
+		    CheckpointDriverCache();
+		    spec->pipeline_layout       = result.pipeline_layout;
+		    spec->pipeline              = result.pipeline;
+		    spec->descriptor_set_layout = result.descriptor_set_layout;
+		    spec->push_stages           = result.push_stages;
+		    spec->uses_push_descriptors = result.uses_push_descriptors;
+		    spec->uses_image_heap       = result.uses_image_heap;
+		    PipelineTraceDone("compute-spec", &result, result.pipeline != vk::Pipeline {nullptr});
+		    g_compile_count.fetch_add(1, std::memory_order_relaxed);
+		    spec->done.store(true, std::memory_order_release);
+	    };
+	const auto tag =
+	    AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline, .key = module_id};
+	if (priority) {
+		// Enqueue-time speculation: the scan is ahead of the ring, so run it first.
+		m_async_compiler.PostPriority(std::move(job), tag);
+	} else {
+		// A dispatch waiting on this module chained the pipeline. Execution work stays ahead
+		// of speculation, but a priority post here would jump ahead of the queued *module*
+		// compiles the ring is also waiting for (the blanket-chaining regression).
+		m_async_compiler.Post(std::move(job), tag);
+	}
 }
 
 void PipelineCache::PrefetchGraphics(const HW::Context& context, const HW::UserConfig& user_config,
@@ -1925,14 +2349,15 @@ void PipelineCache::SpeculateGraphicsPipeline(const HW::Context&     registers,
 	spec_posted.fetch_add(1, std::memory_order_relaxed);
 	report();
 	m_async_compiler.PostPrefetch(
-	    [graphics = &m_graphics, driver_cache = m_driver_cache, key, stages,
+	    [graphics = &m_graphics, key, stages,
 	     node = &pipeline, this, done]() mutable {
 		    std::array<const ShaderModule*, 4> stage_ptrs {};
 		    for (uint32_t i = 0; i < stage_ptrs.size(); i++) {
 			    stage_ptrs[i] = stages[i].module != nullptr ? &stages[i] : nullptr;
 		    }
 		    PipelineTraceRun("graphics-spec", node);
-		    CreatePipelineInternal(*graphics, *node, key, stage_ptrs, driver_cache);
+		    CreatePipelineInternal(*graphics, *node, key, stage_ptrs, WorkerPipelineCache(), false);
+		    NoteWorkerPipelineCreated();
 		    StorePipeline(key);
 		    CheckpointDriverCache();
 		    PipelineTraceDone("graphics-spec", node, node->pipeline != vk::Pipeline {nullptr});
@@ -2175,8 +2600,12 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 			if (SuspendCurrentPm4()) {
 				if (Pm4AsyncBudgetExhausted()) {
 					CancelCurrentPm4Suspend();
-					AsyncTraceSkip("graphics-wait", 0);
-					return false;
+					AsyncTraceSkip("graphics-inline-wait", 0);
+					if (!AwaitDependencyDone(*pending->second, 0, "graphics pipeline")) {
+						PipelineNoteSkip();
+						AsyncTraceSkip("graphics-wait", 0);
+						return false;
+					}
 				}
 				PipelineTracePending("graphics", &pipeline);
 				if (AsyncWaitTraceEnabled() && AsyncTraceDue()) {
@@ -2262,14 +2691,15 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 			     static_cast<unsigned long long>(snapshot.running_ms));
 		}
 	}
-	m_async_compiler.PostPriority([graphics = &m_graphics, driver_cache = m_driver_cache, key, stages,
+	m_async_compiler.PostPriority([graphics = &m_graphics, key, stages,
 	                       node = &pipeline, this, done]() mutable {
 		std::array<const ShaderModule*, 4> stage_ptrs {};
 		for (uint32_t i = 0; i < stage_ptrs.size(); i++) {
 			stage_ptrs[i] = stages[i].module != nullptr ? &stages[i] : nullptr;
 		}
 		PipelineTraceRun("graphics", node);
-		CreatePipelineInternal(*graphics, *node, key, stage_ptrs, driver_cache);
+		CreatePipelineInternal(*graphics, *node, key, stage_ptrs, WorkerPipelineCache(), false);
+		NoteWorkerPipelineCreated();
 		StorePipeline(key);
 		CheckpointDriverCache();
 		PipelineTraceDone("graphics", node, node->pipeline != vk::Pipeline {nullptr});
@@ -2278,13 +2708,74 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::GraphicsPipeline, .key = 0});
 	if (Pm4AsyncBudgetExhausted()) {
 		CancelCurrentPm4Suspend();
-		AsyncTraceSkip("graphics-post", 0);
+		AsyncTraceSkip("graphics-post-inline-wait", 0);
+		if (!AwaitDependencyDone(*done, 0, "graphics pipeline")) {
+			PipelineNoteSkip();
+			AsyncTraceSkip("graphics-post", 0);
+			return false;
+		}
+		m_pending_graphics.erase(key);
+		return pipeline.pipeline != nullptr;
 	}
 	return false;
 }
 
 bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_info) {
 	const auto& module = *input_info.stage.module;
+	std::shared_ptr<SpecCompute> spec;
+	{
+		std::scoped_lock lock(m_spec_compute_mutex);
+		const auto       found = m_spec_compute.find(module.id);
+		if (found != m_spec_compute.end()) {
+			spec = found->second;
+		}
+	}
+	if (spec) {
+		if (!spec->done.load(std::memory_order_acquire)) {
+			if (SuspendCurrentPm4()) {
+				if (Pm4AsyncBudgetExhausted()) {
+					if (CurrentPm4IsAsyncCompute()) {
+						AsyncTraceSkip("compute-spec-async-suspend", module.id);
+						return false;
+					}
+					CancelCurrentPm4Suspend();
+					AsyncTraceSkip("compute-spec-inline-wait", module.id);
+					if (!AwaitDependencyDone(spec->done, module.id, "compute pipeline")) {
+						PipelineNoteSkip();
+						AsyncTraceSkip("compute-wait", module.id);
+						return false;
+					}
+				} else {
+					return false;
+				}
+			} else {
+				while (!spec->done.load(std::memory_order_acquire)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+			}
+		}
+		{
+			std::scoped_lock lock(m_spec_compute_mutex);
+			m_spec_compute.erase(module.id);
+			if (spec->pipeline == nullptr) {
+				// The worker's creation failed: forget the attempt so a later frame can
+				// retry through the normal path instead of skipping forever.
+				m_spec_compute_posted.erase(module.id);
+				spec = nullptr;
+			}
+		}
+		if (spec) {
+			auto& pipeline = m_compute_pipelines.try_emplace(module.id).first->second;
+			pipeline.pipeline_layout       = spec->pipeline_layout;
+			pipeline.pipeline              = spec->pipeline;
+			pipeline.descriptor_set_layout = spec->descriptor_set_layout;
+			pipeline.push_stages           = spec->push_stages;
+			pipeline.uses_push_descriptors = spec->uses_push_descriptors;
+			pipeline.uses_image_heap       = spec->uses_image_heap;
+			pipeline.speculated            = true;
+			return true;
+		}
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline       = iter->second;
 	if (!inserted) {
@@ -2295,9 +2786,17 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 		if (!pending->second->load(std::memory_order_acquire)) {
 			if (SuspendCurrentPm4()) {
 				if (Pm4AsyncBudgetExhausted()) {
+					if (CurrentPm4IsAsyncCompute()) {
+						AsyncTraceSkip("compute-async-suspend", module.id);
+						return false;
+					}
 					CancelCurrentPm4Suspend();
-					AsyncTraceSkip("compute-wait", module.id);
-					return false;
+					AsyncTraceSkip("compute-inline-wait", module.id);
+					if (!AwaitDependencyDone(*pending->second, module.id, "compute pipeline")) {
+						PipelineNoteSkip();
+						AsyncTraceSkip("compute-wait", module.id);
+						return false;
+					}
 				}
 				PipelineTracePending("compute", &pipeline);
 				if (AsyncWaitTraceEnabled() && AsyncTraceDue()) {
@@ -2354,19 +2853,31 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 			     static_cast<unsigned long long>(snapshot.running_ms));
 		}
 	}
-	m_async_compiler.PostPriority([graphics = &m_graphics, driver_cache = m_driver_cache,
+	m_async_compiler.PostPriority([graphics = &m_graphics,
 	                       module = std::move(snapshot), node = &pipeline, this,
 	                       done]() mutable {
 		PipelineTraceRun("compute", node);
-		CreatePipelineInternal(*graphics, *node, module, driver_cache);
+		CreatePipelineInternal(*graphics, *node, module, WorkerPipelineCache(), false);
+		NoteWorkerPipelineCreated();
 		CheckpointDriverCache();
 		PipelineTraceDone("compute", node, node->pipeline != vk::Pipeline {nullptr});
 		g_compile_count.fetch_add(1, std::memory_order_relaxed);
 		done->store(true, std::memory_order_release);
 	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline, .key = module.id});
 	if (Pm4AsyncBudgetExhausted()) {
+		if (CurrentPm4IsAsyncCompute()) {
+			AsyncTraceSkip("compute-post-async-suspend", module.id);
+			return false;
+		}
 		CancelCurrentPm4Suspend();
-		AsyncTraceSkip("compute-post", module.id);
+		AsyncTraceSkip("compute-post-inline-wait", module.id);
+		if (!AwaitDependencyDone(*done, module.id, "compute pipeline")) {
+			PipelineNoteSkip();
+			AsyncTraceSkip("compute-post", module.id);
+			return false;
+		}
+		m_pending_compute.erase(module.id);
+		return pipeline.pipeline != nullptr;
 	}
 	return false;
 }

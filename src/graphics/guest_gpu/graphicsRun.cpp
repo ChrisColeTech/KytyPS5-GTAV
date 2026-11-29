@@ -112,6 +112,51 @@ static std::atomic<uint64_t> g_gpu_progress {0};
 // moving during a stalled ring, so the watchdog's progress branch watches this instead.
 static std::atomic<uint64_t> g_pm4_completions {0};
 
+// What the GPU thread is doing right now, so a stall dump names the phase instead of
+// guessing from counters: a thread parked in a compile scan, a native command or host
+// flush is a very different stall from one spinning in the pick loop.
+enum class GpuThreadPhase : uint32_t {
+	Idle,        // no work: parked on m_work_available
+	Prefetch,    // RunPrefetch (speculative shadow scan, may post/await compiles)
+	Command,     // executing a SendCommand callback (buffer unmap, scheduler wait)
+	Process,     // executing a queued submission on a CommandProcessor
+	Drain,       // running drained suspend points out of order
+	AllBlocked,  // pick loop found every queue front blocked (100 ms retry sleep)
+	Shutdown,
+};
+static std::atomic<uint32_t> g_gpu_thread_phase {static_cast<uint32_t>(GpuThreadPhase::Idle)};
+static std::atomic<uint32_t> g_gpu_thread_phase_detail {0}; // queue id or submission type
+static std::atomic<uint64_t> g_gpu_thread_phase_since_ns {0};
+static std::atomic<uint64_t> g_prefetch_ns {0};
+static std::atomic<uint64_t> g_prefetch_scans {0};
+static std::atomic<uint64_t> g_process_ns {0};
+static std::atomic<uint64_t> g_process_ns_max {0};
+static std::atomic<uint32_t> g_last_process_queue {0};
+static std::atomic<uint32_t> g_last_process_type {0};
+static std::atomic<uint64_t> g_last_process_ns {0};
+static std::atomic<uint64_t> g_commands_run {0};
+static std::atomic<uint64_t> g_flip_preps_run {0};
+static std::atomic<uint64_t> g_suspend_points_run {0};
+
+static const char* GpuThreadPhaseName(uint32_t phase) {
+	switch (static_cast<GpuThreadPhase>(phase)) {
+		case GpuThreadPhase::Idle: return "idle";
+		case GpuThreadPhase::Prefetch: return "prefetch";
+		case GpuThreadPhase::Command: return "command";
+		case GpuThreadPhase::Process: return "process";
+		case GpuThreadPhase::Drain: return "drain";
+		case GpuThreadPhase::AllBlocked: return "all-blocked";
+		case GpuThreadPhase::Shutdown: return "shutdown";
+	}
+	return "?";
+}
+
+static void SetGpuThreadPhase(GpuThreadPhase phase, uint32_t detail = 0) {
+	g_gpu_thread_phase_detail.store(detail, std::memory_order_relaxed);
+	g_gpu_thread_phase_since_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
+	g_gpu_thread_phase.store(static_cast<uint32_t>(phase), std::memory_order_relaxed);
+}
+
 #ifdef _WIN32
 #include <tlhelp32.h>
 // Diagnostics: the basename of the module containing an address, if any.
@@ -277,6 +322,45 @@ static void DumpAllThreadsBrief() {
 }
 #endif
 
+// A one-line snapshot of the GPU thread's phase and the work counters since the previous
+// watchdog sample, so a stall dump distinguishes "parked in a compile" from "spinning in
+// the pick loop" without reading the per-thread stacks first.
+static void DumpGpuThreadPhase(uint64_t iterations_delta, uint64_t progress_delta,
+                               uint64_t completions_delta, uint64_t compiles_delta) {
+	const auto now        = Common::SteadyNs();
+	const auto phase      = g_gpu_thread_phase.load(std::memory_order_relaxed);
+	const auto since      = g_gpu_thread_phase_since_ns.load(std::memory_order_relaxed);
+	const auto in_phase_ms = now > since ? (now - since) / 1000000ull : 0;
+	std::printf("--- gpu thread: phase=%s detail=%u in_phase=%llums iters+%llu progress+%llu"
+	            " pm4+%llu compiles+%llu skips=%llu cmds=%llu flips=%llu points=%llu"
+	            " prefetch_scans=%llu prefetch=%llums process=%llums(peak %llums)"
+	            " last=q%u/type%u/%llums ---\n",
+	            GpuThreadPhaseName(phase),
+	            g_gpu_thread_phase_detail.load(std::memory_order_relaxed),
+	            static_cast<unsigned long long>(in_phase_ms),
+	            static_cast<unsigned long long>(iterations_delta),
+	            static_cast<unsigned long long>(progress_delta),
+	            static_cast<unsigned long long>(completions_delta),
+	            static_cast<unsigned long long>(compiles_delta),
+	            static_cast<unsigned long long>(PipelineSkipCount()),
+	            static_cast<unsigned long long>(g_commands_run.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_flip_preps_run.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_suspend_points_run.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_prefetch_scans.load(std::memory_order_relaxed)),
+	            static_cast<unsigned long long>(g_prefetch_ns.load(std::memory_order_relaxed) /
+	                                            1000000ull),
+	            static_cast<unsigned long long>(g_process_ns.load(std::memory_order_relaxed) /
+	                                            1000000ull),
+	            static_cast<unsigned long long>(g_process_ns_max.load(std::memory_order_relaxed) /
+	                                            1000000ull),
+	            g_last_process_queue.load(std::memory_order_relaxed),
+	            g_last_process_type.load(std::memory_order_relaxed),
+	            static_cast<unsigned long long>(g_last_process_ns.load(std::memory_order_relaxed) /
+	                                            1000000ull));
+	std::printf("--- presentation: %s---\n", Libs::VideoOut::VideoOutPresentationStatsString().c_str());
+	std::fflush(stdout);
+}
+
 static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 #ifdef _WIN32
 	if (!GpuWatchdogEnabled()) {
@@ -315,6 +399,8 @@ static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 				dumps++;
 				stalled_samples = 0;
 			std::printf("--- GPU thread stalled for 8 seconds ---\n");
+			DumpGpuThreadPhase(iterations - last_iterations, progress - last_progress,
+			                   completions - last_completions, compiles - last_compiles);
 			DumpGpuThreadStack(native_handle);
 			std::printf("--- GPU thread stall queues:%s---\n", gpu->StallQueuesString().c_str());
 			if (StallTopologyEnabled()) {
@@ -346,6 +432,8 @@ static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 			std::printf("--- LOADING STALL: presenting without compiling for 20 seconds"
 			            ": queues:%s---\n",
 			            gpu->StallQueuesString().c_str());
+			DumpGpuThreadPhase(iterations - last_iterations, progress - last_progress,
+			                   completions - last_completions, compiles - last_compiles);
 			if (StallTopologyEnabled()) {
 				std::printf("--- stall topology:%s---\n", gpu->StallTopologyString().c_str());
 				Loader::KytyDumpGuestSyncDiagnostics();
@@ -368,6 +456,8 @@ static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 			stalled_samples = 0;
 		std::printf("--- GPU progress stalled for 12 seconds: queues:%s---\n",
 		            gpu->StallQueuesString().c_str());
+		DumpGpuThreadPhase(iterations - last_iterations, progress - last_progress,
+		                   completions - last_completions, compiles - last_compiles);
 		if (StallTopologyEnabled()) {
 			std::printf("--- stall topology:%s---\n", gpu->StallTopologyString().c_str());
 			// The GPU thread's own parked stack: the brief dump below cannot name it.
@@ -434,6 +524,14 @@ bool Pm4AsyncBudgetExhausted() {
 		return false;
 	}
 	return now >= session.deadline_ns;
+}
+
+// True while the executing ring is an async compute queue. Such a submission carries no flip
+// of its own, so when its pipeline is still compiling it may stay suspended and be retried:
+// the GPU thread keeps servicing the graphics queue (and presenting) meanwhile. Waiting inline
+// here froze the whole GPU thread for the minutes a large first-use compute batch needs.
+bool CurrentPm4IsAsyncCompute() {
+	return g_current_execution != nullptr && g_current_queue_id != 0;
 }
 
 // Cancels a suspension that was requested before the wait budget ran out, so the PM4
@@ -536,7 +634,9 @@ std::string GuestGpu::StallTopologyString() {
 	};
 	struct EntryCopy {
 		uint32_t                queue_id       = 0;
+		uint32_t                type           = 0;
 		bool                    front          = false;
+		bool                    blocked        = false;
 		Pm4SuspendReason        reason         = Pm4SuspendReason::None;
 		bool                    rewind_wait    = false;
 		uint64_t                hash_enqueue   = 0;
@@ -551,25 +651,27 @@ std::string GuestGpu::StallTopologyString() {
 		auto& queue = m_queues[id];
 		for (size_t i = 0; i < queue.size() && i < 8; i++) {
 			const auto& submission = queue[i];
-			if (submission.type != SubmissionType::Commands) {
-				continue;
-			}
 			EntryCopy entry;
-			entry.queue_id     = id;
-			entry.front        = i == 0;
-			entry.reason       = submission.execution.m_suspend_reason;
-			entry.rewind_wait  = submission.execution.m_rewind_wait;
-			entry.hash_enqueue = submission.hash_enqueue;
-			entry.root         = {submission.commands.data(),
-			                       static_cast<uint32_t>(submission.commands.size()), 0};
-			for (const auto& cursor: submission.execution.m_buffer_stack) {
-				entry.cursors.push_back({cursor.commands.data(),
-				                         static_cast<uint32_t>(cursor.commands.size()),
-				                         cursor.offset_dw});
+			entry.queue_id = id;
+			entry.type     = static_cast<uint32_t>(submission.type);
+			entry.front    = i == 0;
+			entry.blocked  = submission.blocked;
+			if (submission.type == SubmissionType::Commands) {
+				entry.reason       = submission.execution.m_suspend_reason;
+				entry.rewind_wait  = submission.execution.m_rewind_wait;
+				entry.hash_enqueue = submission.hash_enqueue;
+				entry.root         = {submission.commands.data(),
+				                       static_cast<uint32_t>(submission.commands.size()), 0};
+				for (const auto& cursor: submission.execution.m_buffer_stack) {
+					entry.cursors.push_back({cursor.commands.data(),
+					                         static_cast<uint32_t>(cursor.commands.size()),
+					                         cursor.offset_dw});
+				}
 			}
 			entries.push_back(std::move(entry));
 		}
 	}
+	const size_t bringup_flip_preps = m_flip_preps.size();
 	m_queue_mutex.Unlock();
 
 	// Every label release the snapshotted submissions carry, for the wait correlation.
@@ -580,10 +682,14 @@ std::string GuestGpu::StallTopologyString() {
 	};
 	std::vector<ReleaseCopy> releases;
 	std::string              out;
+	if (bringup_flip_preps != 0) {
+		out += fmt::format(" flip_preps_lane={}", bringup_flip_preps);
+	}
 	for (size_t index = 0; index < entries.size(); index++) {
 		auto& entry = entries[index];
-		out += fmt::format(" q{}[{}] reason={} rewind={} stack={} hash={}", entry.queue_id,
-		                   entry.front ? "front" : "behind", static_cast<uint32_t>(entry.reason),
+		out += fmt::format(" q{}[{}] type={} blocked={} reason={} rewind={} stack={} hash={}",
+		                   entry.queue_id, entry.front ? "front" : "behind", entry.type,
+		                   static_cast<int>(entry.blocked), static_cast<uint32_t>(entry.reason),
 		                   static_cast<int>(entry.rewind_wait), entry.cursors.size(),
 		                   entry.hash_enqueue);
 		if (entry.hash_enqueue != 0) {
@@ -749,6 +855,7 @@ void GuestGpu::RunPrefetch() {
 			shadow->Reset();
 			continue;
 		}
+		g_prefetch_scans.fetch_add(1, std::memory_order_relaxed);
 		shadow->PrefetchScan(request.commands);
 	}
 }
@@ -1269,7 +1376,10 @@ void GuestGpu::ThreadRun(void* data) {
 		// Run speculative compiles ahead of the ring: while this thread was occupied (or
 		// waiting on its own compile), newly enqueued submissions have had time to queue,
 		// so their dispatches' modules can be built before execution reaches them.
+		SetGpuThreadPhase(GpuThreadPhase::Prefetch);
+		const auto prefetch_begin = Common::SteadyNs();
 		gpu->RunPrefetch();
+		g_prefetch_ns.fetch_add(Common::SteadyNs() - prefetch_begin, std::memory_order_relaxed);
 		if (Pm4SuspendTraceEnabled()) {
 			static std::atomic<uint64_t> next_heartbeat_ns {0};
 			const uint64_t              now = Common::SteadyNs();
@@ -1329,6 +1439,7 @@ void GuestGpu::ThreadRun(void* data) {
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
+				SetGpuThreadPhase(GpuThreadPhase::Idle);
 				gpu->m_idle.Signal();
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 			}
@@ -1417,6 +1528,7 @@ void GuestGpu::ThreadRun(void* data) {
 						LOGF("\tFLIPT gpu all-fronts-blocked: waiting 100ms\n");
 					}
 					gpu->m_processing = false;
+					SetGpuThreadPhase(GpuThreadPhase::AllBlocked);
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
@@ -1439,8 +1551,10 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				SetGpuThreadPhase(GpuThreadPhase::Command);
 				command();
 			}
+			g_commands_run.fetch_add(1, std::memory_order_relaxed);
 			g_gpu_progress.fetch_add(1, std::memory_order_relaxed);
 		
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -1451,13 +1565,32 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 
+		const auto process_begin = Common::SteadyNs();
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
+			SetGpuThreadPhase(GpuThreadPhase::Process, submission.queue_id);
 			g_current_queue_id       = submission.queue_id;
 			g_current_submission_seq = submission.sequence;
 			return gpu->Process(submission);
 		}();
+		{
+			const auto elapsed = Common::SteadyNs() - process_begin;
+			g_process_ns.fetch_add(elapsed, std::memory_order_relaxed);
+			auto peak = g_process_ns_max.load(std::memory_order_relaxed);
+			while (peak < elapsed && !g_process_ns_max.compare_exchange_weak(
+			                             peak, elapsed, std::memory_order_relaxed)) {
+			}
+			g_last_process_queue.store(submission.queue_id, std::memory_order_relaxed);
+			g_last_process_type.store(static_cast<uint32_t>(submission.type),
+			                          std::memory_order_relaxed);
+			g_last_process_ns.store(elapsed, std::memory_order_relaxed);
+			if (submission.type == SubmissionType::FlipPreparation) {
+				g_flip_preps_run.fetch_add(1, std::memory_order_relaxed);
+			} else if (submission.type == SubmissionType::SuspendPoint) {
+				g_suspend_points_run.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 
 		// A suspend point released while the queue lock is up: drained out of order below.
 		std::vector<Submission> drained_points;
@@ -1577,7 +1710,9 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 		for (auto& point: drained_points) {
 			// The suspend point's own processing: age caches and release the filler.
+			SetGpuThreadPhase(GpuThreadPhase::Drain);
 			(void)gpu->Process(point);
+			g_suspend_points_run.fetch_add(1, std::memory_order_relaxed);
 			g_gpu_progress.fetch_add(1, std::memory_order_relaxed);
 				}
 	}

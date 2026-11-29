@@ -6,4 +6,6 @@ _Build/vscode-clang/
 _Build/
 cmake-build-debug/
 _PipelineCache/
-CMakeUserPresets.jsoncontrib/gta6/__pycache__/
+CMakeUserPresets.json
+contrib/gta6/__pycache__/
+

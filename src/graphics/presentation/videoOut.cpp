@@ -9,6 +9,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
@@ -43,6 +44,16 @@ namespace Libs::VideoOut {
 LIB_NAME("VideoOut", "VideoOut");
 
 namespace EventQueue = LibKernel::EventQueue;
+
+// Presentation cadence counters (see VideoOutPresentationStatsString): relaxed atomics
+// touched on the present/vblank/flip paths so the stall watchdog can name which side of
+// the guest flip handshake went silent without perturbing it.
+static std::atomic<uint64_t> g_pres_vblanks {0};
+static std::atomic<uint64_t> g_pres_flips {0};
+static std::atomic<uint64_t> g_pres_requests {0};
+static std::atomic<uint64_t> g_pres_completes {0};
+static std::atomic<uint64_t> g_pres_triggers {0};
+static std::atomic<uint64_t> g_pres_last_flip_ns {0};
 
 constexpr int      VIDEO_OUT_EVENT_FLIP                                 = 0;
 constexpr int      VIDEO_OUT_EVENT_VBLANK                               = 1;
@@ -391,6 +402,9 @@ static void TriggerVideoOutEvents(VideoOutConfig& video_out, VideoOutEventKind k
 	if (FlipTraceEnabled()) {
 		LOGF("\tFLIPT trigger kind=%d registrations=%zu\n", static_cast<int>(kind), queues.size());
 	}
+	if (kind == VideoOutEventKind::Flip) {
+		g_pres_triggers.fetch_add(queues.size(), std::memory_order_relaxed);
+	}
 	for (const auto& registration: queues) {
 		const auto result =
 		    EventQueue::KernelTriggerEvent(registration->handle, VideoOutEventId(kind),
@@ -556,6 +570,7 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_arg, source, request_id)) {
 		return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
 	}
+	g_pres_requests.fetch_add(1, std::memory_order_relaxed);
 	if (FlipTraceEnabled()) {
 		LOGF("\tFLIPT reserve id=%llu handle=%d index=%d mode=%d arg=%lld src=%s pend=%d\n",
 		     static_cast<unsigned long long>(request_id), handle, index, flip_mode,
@@ -634,6 +649,20 @@ VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height, Graphics::Presente
 
 void VideoOutShutdown() {
 	g_video_out_driver.reset();
+}
+
+std::string VideoOutPresentationStatsString() {
+	const auto now       = Common::SteadyNs();
+	const auto last_ns   = g_pres_last_flip_ns.load(std::memory_order_relaxed);
+	const auto age_ms    = last_ns == 0 || now < last_ns ? 0 : (now - last_ns) / 1000000ull;
+	return fmt::format(" vblanks={} flips={} requests={} completes={} triggers={}"
+	                   " last_flip_age={}ms",
+	                   g_pres_vblanks.load(std::memory_order_relaxed),
+	                   g_pres_flips.load(std::memory_order_relaxed),
+	                   g_pres_requests.load(std::memory_order_relaxed),
+	                   g_pres_completes.load(std::memory_order_relaxed),
+	                   g_pres_triggers.load(std::memory_order_relaxed),
+	                   static_cast<unsigned long long>(age_ms));
 }
 
 VideoOutDriver::Impl::~Impl() {
@@ -818,6 +847,7 @@ void VideoOutDriver::Impl::VblankEnd() {
 		if (ctx.opened) {
 			ctx.mutex.Lock();
 			ctx.vblank_status.count++;
+			g_pres_vblanks.fetch_add(1, std::memory_order_relaxed);
 			ctx.vblank_status.processTime        = LibKernel::KernelGetProcessTime();
 			ctx.vblank_status.reserved           = LibKernel::KernelReadTsc();
 			ctx.vblank_status.processTimeCounter = LibKernel::KernelGetProcessTimeCounter();
@@ -1072,6 +1102,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
+	g_pres_completes.fetch_add(1, std::memory_order_relaxed);
 	if (FlipTraceEnabled()) {
 		LOGF("\tFLIPT complete id=%llu\n", static_cast<unsigned long long>(request_id));
 	}
@@ -1206,6 +1237,8 @@ bool FlipQueue::Flip() {
 		auto& r = *it;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		r.cfg->flip_status.count++;
+		g_pres_flips.fetch_add(1, std::memory_order_relaxed);
+		g_pres_last_flip_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
 		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
 		r.cfg->flip_status.submitProcessTimeCounter = r.submit_ptc;

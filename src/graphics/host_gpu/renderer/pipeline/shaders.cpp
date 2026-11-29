@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -200,11 +202,15 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache) {
-	// The driver cache is also read by the store thread (vkGetPipelineCacheData) and
-	// written by the async compiler; Vulkan requires host access to a pipeline cache to
-	// be externally synchronized, and an unsynchronized access can wedge the driver.
-	const std::scoped_lock driver_cache_lock(DriverCacheMutex());
+                            vk::PipelineCache driver_cache, bool cache_is_shared) {
+	// The process-wide driver cache is also read by the store thread and written by the
+	// async compiler; Vulkan requires host access to a pipeline cache to be externally
+	// synchronized. A worker's scratch cache is private, so it needs no lock and creations
+	// from different workers run concurrently.
+	std::optional<std::scoped_lock<std::mutex>> driver_cache_lock;
+	if (cache_is_shared) {
+		driver_cache_lock.emplace(DriverCacheMutex());
+	}
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
 	const auto& static_params = key.static_params;
@@ -426,8 +432,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 }
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache) {
-	const std::scoped_lock driver_cache_lock(DriverCacheMutex());
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            bool cache_is_shared) {
+	std::optional<std::scoped_lock<std::mutex>> driver_cache_lock;
+	if (cache_is_shared) {
+		driver_cache_lock.emplace(DriverCacheMutex());
+	}
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
