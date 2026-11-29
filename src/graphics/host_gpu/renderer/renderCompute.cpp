@@ -564,6 +564,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (args.x > limits.maxComputeWorkGroupCount[0] ||
 		    args.y > limits.maxComputeWorkGroupCount[1] ||
 		    args.z > limits.maxComputeWorkGroupCount[2]) {
+			PipelineNoteCorrectnessFailure(CorrectnessFailure::InvalidIndirectDimensions);
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
 				LOGF("GraphicsRenderDispatchIndirect: skipping invalid indirect dispatch groups="

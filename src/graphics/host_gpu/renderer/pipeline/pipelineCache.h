@@ -203,6 +203,7 @@ public:
 		JobKind  running_kind = JobKind::Module;
 		uint64_t running_key  = 0;
 		uint64_t running_ms   = 0;
+		uint32_t running_worker = UINT32_MAX;
 	};
 	AsyncCompiler();
 	~AsyncCompiler();
@@ -243,13 +244,16 @@ private:
 	std::atomic<uint64_t>                    m_posted   = 0;
 	std::atomic<uint64_t>                    m_started  = 0;
 	std::atomic<uint64_t>                    m_finished = 0;
-	std::atomic<uint32_t>                    m_running_kind = 0;
-	std::atomic<uint64_t>                    m_running_key  = 0;
-	std::atomic<uint64_t>                    m_running_since_ns = 0;
+	struct RunningSlot {
+		std::atomic<uint32_t> kind {0};
+		std::atomic<uint64_t> key {0};
+		std::atomic<uint64_t> since_ns {0};
+	};
+	std::array<RunningSlot, 16>               m_running;
 	// Declared last, so they drain the queue and join before the rest is destroyed.
 	// One thread by default; GTA VI's compile storm is throughput-bound and sets more.
 	std::vector<std::jthread> m_threads;
-	void WorkerRun(std::stop_token stop);
+	void WorkerRun(std::stop_token stop, uint32_t worker_id);
 	uint64_t PostWith(Common::UniqueFunction<void>&& job, JobTag tag, bool priority,
 	                  bool speculative);
 };
@@ -514,6 +518,17 @@ std::mutex& DriverCacheMutex();
 // leaves the GPU-visible state a pass would have produced unproduced.
 [[nodiscard]] uint64_t PipelineSkipCount();
 void                    PipelineNoteSkip();
+enum class CorrectnessFailure : uint32_t {
+	SemanticFallback,
+	SpecializationCap,
+	InvalidDescriptor,
+	InvalidVertexBinding,
+	InvalidIndirectDimensions,
+	DependencyTimeout,
+	Count,
+};
+void                   PipelineNoteCorrectnessFailure(CorrectnessFailure failure);
+[[nodiscard]] uint64_t PipelineCorrectnessFailureCount(CorrectnessFailure failure);
 // cache_is_shared: the caller passes the process-wide driver pipeline cache, whose host
 // access Vulkan requires to be externally synchronized. An asynchronous worker instead
 // passes its own scratch cache (false), so driver compilations run in parallel and one

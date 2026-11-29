@@ -23,6 +23,17 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
+static std::atomic<uint64_t> g_invalid_descriptors {0};
+static std::atomic<uint64_t> g_semantic_fallbacks {0};
+
+uint64_t InvalidDescriptorCount() {
+	return g_invalid_descriptors.load(std::memory_order_relaxed);
+}
+
+uint64_t SemanticFallbackCount() {
+	return g_semantic_fallbacks.load(std::memory_order_relaxed);
+}
+
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor) {
 	const auto size = descriptor.GetSize();
 	// OOB_SELECT=2 tests only NumRecords != 0. A zero-stride vector access still spans its payload.
@@ -36,6 +47,7 @@ namespace {
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
 bool SpecializationFail(std::string_view message) {
+	g_invalid_descriptors.fetch_add(1, std::memory_order_relaxed);
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -292,6 +304,17 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
 			return SpecializationFail("indirect formatted buffers require a supported indexed format");
+		bool swizzle_changed = false;
+		if (resource.read) {
+			for (uint32_t component = 0; component < format.component_count; ++component) {
+				swizzle_changed |= GetDstSel(descriptor.DstSelXYZW(), component) !=
+				                   GetDstSel(resource.descriptor_swizzle, component);
+			}
+		}
+		if ((resource.descriptor_format != Prospero::BufferFormat::kInvalid &&
+		     descriptor.Format() != resource.descriptor_format) || swizzle_changed) {
+			return SpecializationFail("indirect formatted buffer changed its proven format or swizzle");
+		}
 		// Formatted stores transfer whole format elements from sequential registers and
 		// ignore DstSel (loads honor it): every format whose type decodes is stored
 		// exactly, whatever stride covers its records. The alignment checks below keep
@@ -351,7 +374,7 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 	return true;
 }
 
-// KYTY_INDIRECT_EMPTY_FALLBACK (default on): an indirect descriptor whose selector keys cannot
+// KYTY_INDIRECT_EMPTY_FALLBACK (default off): an indirect descriptor whose selector keys cannot
 // be resolved is treated as an empty selection instead of failing the dispatch. The selector
 // table is guest memory that a GPU producer may not have written yet when the host materializes
 // this dispatch; skipping the dispatch also drops the release packet it would have carried,
@@ -360,7 +383,7 @@ bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::
 bool IndirectEmptyFallbackEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_INDIRECT_EMPTY_FALLBACK");
-		return text == nullptr || std::strcmp(text, "0") != 0;
+		return text != nullptr && std::strcmp(text, "0") != 0;
 	}();
 	return enabled;
 }
@@ -763,8 +786,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan& program, uint32_t source_
 			count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
-			const uint64_t row_limit =
-			    indirect.table_scalar ? MaxIndirectScalarTableRows : MaxIndirectDescriptorProbes;
+			// The large scalar limit is only safe for a flat table. A pointer row expands
+			// child descriptors, so reject it before reading either the row or pointee.
+			const uint64_t row_limit = indirect.table_scalar && pointer == nullptr
+			                               ? MaxIndirectScalarTableRows
+			                               : MaxIndirectDescriptorProbes;
 			const bool too_many = count * child_count > row_limit;
 			// Keep a bounded buffer's complete GPU-selectable table whenever it fits.
 			use_selector = buffer_selector && too_many;
@@ -973,6 +999,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan& program, uint32_t source_
 					if (!IndirectEmptyFallbackEnabled()) {
 						return failed("selector key resolution");
 					}
+					g_semantic_fallbacks.fetch_add(1, std::memory_order_relaxed);
 					static std::atomic<uint32_t> logged {0};
 					if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
 						std::fprintf(stderr,
@@ -1132,6 +1159,11 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
 		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
+			if (base.atomic64 || format != Prospero::BufferFormat::k8UInt) {
+				return SpecializationFail(fmt::format(
+				    "image resource {} has unsupported atomic format {}", i,
+				    static_cast<uint32_t>(format)));
+			}
 			// A title may declare an 8/16-bit storage format but issue 32-bit atomics; the
 			// hardware addresses such an image as 32-bit words. Re-view the same byte range
 			// as R32_UINT (width in texels divided by four, height unchanged) so the atomics
@@ -1141,8 +1173,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			auto&          dwords          = snapshot.images[i].dwords;
 			const uint32_t width_minus_one = ((dwords[1] >> 30u) & 0x3u) |
 			                                 ((dwords[2] & 0xFFFu) << 2u);
+			const uint64_t byte_width =
+			    uint64_t {width_minus_one + 1u} * Prospero::NumBytesPerElement(format);
 			const uint32_t words_minus_one =
-			    (width_minus_one + 1u) / 4u > 0u ? (width_minus_one + 1u) / 4u - 1u : 0u;
+			    static_cast<uint32_t>((byte_width + 3u) / 4u - 1u);
 			dwords[1] = (dwords[1] & ~(0x1ffu << 20u)) |
 			            (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 20u);
 			dwords[1] = (dwords[1] & ~(0x3u << 30u)) | ((words_minus_one & 0x3u) << 30u);

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -42,6 +43,14 @@ struct ResultBuffer {
 struct HostFile {
 	std::filesystem::path path;
 	uint64_t              size;
+	std::string           guest_path;
+	uint64_t              read_count = 0;
+	uint64_t              first_read_ns = 0;
+	uint64_t              last_read_ns = 0;
+	uint64_t              last_offset = 0;
+	uint64_t              last_size = 0;
+	uint64_t              last_bytes = 0;
+	int                    last_result = OK;
 };
 
 struct ResolvedPathInfo {
@@ -50,6 +59,9 @@ struct ResolvedPathInfo {
 	uint64_t    file_size = 0;
 	bool        is_dir    = false;
 	std::filesystem::path host_path;
+	uint64_t    resolve_count = 0;
+	uint64_t    first_resolve_ns = 0;
+	uint64_t    last_resolve_ns = 0;
 };
 
 static std::mutex                                        g_mutex;
@@ -59,6 +71,11 @@ static std::condition_variable                           g_submission_cv;
 // Resolved files by ID - 1; IDs are never released.
 static std::vector<HostFile>                             g_files;
 static std::unordered_map<std::string, ResolvedPathInfo> g_resolved_paths;
+
+static uint64_t NowNs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	    std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
 	(void)write;
@@ -131,6 +148,29 @@ static bool TryGetHostFileSize(uint32_t file_id, uint64_t* out) {
 	return true;
 }
 
+static void RecordFileRead(uint32_t file_id, uint64_t offset, uint64_t size,
+	                       uint64_t bytes, int result) {
+	std::scoped_lock lock(g_mutex);
+	if (file_id == 0 || file_id > g_files.size()) return;
+	auto& file = g_files[file_id - 1];
+	const auto now = NowNs();
+	if (file.read_count++ == 0) file.first_read_ns = now;
+	file.last_read_ns = now;
+	file.last_offset = offset;
+	file.last_size = size;
+	file.last_bytes = bytes;
+	file.last_result = result;
+	if (file.read_count == 1 || std::has_single_bit(file.read_count)) {
+		LOGF("\tAPR aggregate read: path=%s id=%u calls=%llu first_ns=%llu last_ns=%llu "
+		     "offset=0x%016" PRIx64 " size=0x%016" PRIx64 " bytes=0x%016" PRIx64
+		     " result=0x%08" PRIx32 "\n", file.guest_path.c_str(), file_id,
+		     static_cast<unsigned long long>(file.read_count),
+		     static_cast<unsigned long long>(file.first_read_ns),
+		     static_cast<unsigned long long>(file.last_read_ns), offset, size, bytes,
+		     static_cast<uint32_t>(result));
+	}
+}
+
 // Mounts can appear after a failed lookup (e.g. additional content), so forget negative results.
 void InvalidateFailedResolves() {
 	std::scoped_lock lock(g_mutex);
@@ -176,7 +216,7 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			if (!inserted) {
 				info = it->second;
 			} else if (info.result == OK) {
-				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size});
+				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, path});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
@@ -188,6 +228,22 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		}
 		if (log_missing) {
 			LOGF("\tAPR resolve missing path: %s -> %s\n", guest_path, Common::PathToString(info.host_path).c_str());
+		}
+	}
+	{
+		std::scoped_lock lock(g_mutex);
+		auto& aggregate = g_resolved_paths[path];
+		const auto now = NowNs();
+		if (aggregate.resolve_count++ == 0) aggregate.first_resolve_ns = now;
+		aggregate.last_resolve_ns = now;
+		info = aggregate;
+		if (aggregate.resolve_count == 1 || std::has_single_bit(aggregate.resolve_count)) {
+			LOGF("\tAPR aggregate resolve: path=%s calls=%llu first_ns=%llu last_ns=%llu "
+			     "result=0x%08" PRIx32 " id=%u size=0x%016" PRIx64 "\n", path.c_str(),
+			     static_cast<unsigned long long>(aggregate.resolve_count),
+			     static_cast<unsigned long long>(aggregate.first_resolve_ns),
+			     static_cast<unsigned long long>(aggregate.last_resolve_ns),
+			     static_cast<uint32_t>(aggregate.result), aggregate.file_id, aggregate.file_size);
 		}
 	}
 
@@ -1029,6 +1085,8 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 		uint64_t bytes_read = 0;
 		auto     result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
 		                                      command.size, &bytes_read);
+		AprShared::RecordFileRead(command.file_id, command.file_offset, command.size, bytes_read,
+		                          result);
 		static std::atomic<uint32_t> s_logged_dlc_reads {0};
 		if (host_path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
 			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64

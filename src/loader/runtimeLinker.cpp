@@ -76,7 +76,7 @@ uint32_t Gta6WatchdogTolerance() {
 		const char* text = std::getenv("KYTY_GTA6_WATCHDOG_COUNT");
 		if (text != nullptr) {
 			const auto value = std::strtoul(text, nullptr, 10);
-			return static_cast<uint32_t>(value != 0 ? value : 30u);
+			return static_cast<uint32_t>(value);
 		}
 		return 300u;
 	}();

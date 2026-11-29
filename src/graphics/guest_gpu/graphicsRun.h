@@ -16,6 +16,8 @@
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -86,6 +88,57 @@ private:
 		uint64_t                  hash_enqueue    = 0;
 	};
 
+	enum class LedgerState : uint8_t { Queued, Selected, Suspended, Requeued, Completed, Drained };
+	struct LedgerSpan {
+		const uint32_t*       base = nullptr;
+		uint32_t              size = 0;
+		bool                  indirect = false;
+		uint64_t              hash = 0;
+		std::vector<uint32_t> initial;
+	};
+	struct LedgerWait {
+		uint64_t address = 0;
+		uint64_t value = 0;
+		uint64_t reference = 0;
+		uint64_t mask = 0;
+		uint64_t tick = 0;
+		uint32_t width = 0;
+		uint32_t function = 0;
+		uint32_t span = 0;
+		uint32_t offset = 0;
+	};
+	struct LedgerWrite {
+		uint64_t address = 0;
+		uint64_t value = 0;
+		uint64_t sequence = 0;
+		uint64_t tick = 0;
+		uint32_t queue_id = 0;
+		uint32_t width = 0;
+		uint32_t span = 0;
+		uint32_t offset = 0;
+		bool release = false;
+	};
+	struct LedgerSubmission {
+		uint64_t sequence = 0;
+		uint32_t queue_id = 0;
+		SubmissionType type = SubmissionType::Commands;
+		LedgerState state = LedgerState::Queued;
+		Pm4SuspendReason reason = Pm4SuspendReason::None;
+		uint64_t tick = 0;
+		std::vector<LedgerSpan> spans;
+		std::deque<LedgerWait> waits;
+	};
+
+	void LedgerEnqueue(const Submission& submission);
+	void LedgerStateChange(uint64_t sequence, LedgerState state,
+	                       Pm4SuspendReason reason = Pm4SuspendReason::None);
+	void LedgerEnterSpan(std::span<const uint32_t> commands, bool indirect);
+	void LedgerObserveWait(uint64_t address, uint64_t value, uint64_t reference,
+	                       uint64_t mask, uint32_t width, uint32_t function);
+	void LedgerObserveWrite(uint64_t address, uint64_t value, uint32_t width, bool release,
+	                        uint64_t sequence = 0, uint32_t queue_id = UINT32_MAX);
+	[[nodiscard]] std::string LedgerString();
+
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
@@ -131,6 +184,10 @@ private:
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
 	std::binary_semaphore                          m_suspend_point_ready {1};
+	std::mutex                                     m_ledger_mutex;
+	std::deque<LedgerSubmission>                   m_ledger;
+	std::unordered_map<uint64_t, std::deque<LedgerWrite>> m_ledger_writes;
+	uint64_t                                       m_ledger_tick = 0;
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;

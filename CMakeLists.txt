@@ -857,6 +857,9 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop3-conversions-only)
 	add_test(NAME shader_recompiler_quadmask
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --quadmask-only)
+	add_test(NAME gta6_cross_queue_release
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --cross-queue-release-only)
+	set_tests_properties(gta6_cross_queue_release PROPERTIES TIMEOUT 30)
 	add_test(NAME shader_recompiler_integer16_ternary
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --integer16-ternary-only)
 	add_test(NAME shader_recompiler_mad_u16

@@ -724,7 +724,7 @@ struct PipelineCacheTestAccess {
     for (auto &[key, pipeline] : cache.m_graphics_pipelines) {
       PipelineCache::Pipeline recreated;
       // Test-owned modules are not in the cache.
-      if (!cache.CreateGraphicsPipeline(recreated, key, modules)) continue;
+      if (!cache.CreateGraphicsPipeline(recreated, key, modules, false)) continue;
       device.destroyPipeline(pipeline.pipeline, nullptr);
       device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
       device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
@@ -734,7 +734,13 @@ struct PipelineCacheTestAccess {
     return count;
   }
 
-  static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
+  static auto Compiled(const PipelineCache &cache) {
+    std::array<uint32_t, std::tuple_size_v<decltype(cache.m_compiled)>> compiled{};
+    for (size_t i = 0; i < compiled.size(); i++) {
+      compiled[i] = cache.m_compiled[i].load(std::memory_order_relaxed);
+    }
+    return compiled;
+  }
 
   template <typename InputInfo>
   static const ShaderModule *GetProgram(PipelineCache &cache, const ShaderParams &params,
@@ -24832,7 +24838,24 @@ private:
                                                   physical_devices.data()),
               "vkEnumeratePhysicalDevices");
 
-    for (auto physical : physical_devices) {
+    u32 requested_physical = UINT32_MAX;
+    if (const char *text = std::getenv("KYTY_TEST_GPU"); text != nullptr) {
+      char *end = nullptr;
+      const auto value = std::strtoull(text, &end, 10);
+      Require("VulkanHarness", "physical-device selector",
+              text[0] != '\0' && end != text && *end == '\0' && value <= UINT32_MAX,
+              "KYTY_TEST_GPU must be a Vulkan physical-device index");
+      requested_physical = static_cast<u32>(value);
+      Require("VulkanHarness", "physical-device selector",
+              requested_physical < physical_count,
+              fmt::format("KYTY_TEST_GPU={} is outside the Vulkan physical-device range [0, {})",
+                          requested_physical, physical_count));
+    }
+
+    u32 selected_physical = UINT32_MAX;
+    for (u32 physical_index = 0; physical_index < physical_count; ++physical_index) {
+      if (requested_physical != UINT32_MAX && physical_index != requested_physical) continue;
+      const auto physical = physical_devices[physical_index];
       u32 queue_count = 0;
       physical.getQueueFamilyProperties(&queue_count, nullptr);
       std::vector<vk::QueueFamilyProperties> queues(queue_count);
@@ -24874,6 +24897,7 @@ private:
           }
           m_physical_device = physical;
           m_queue_family = i;
+          selected_physical = physical_index;
           break;
         }
       }
@@ -24882,7 +24906,19 @@ private:
       }
     }
     Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
-            "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics");
+            requested_physical == UINT32_MAX
+                ? "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics"
+                : fmt::format("KYTY_TEST_GPU={} does not satisfy the Vulkan test requirements",
+                              requested_physical));
+    vk::PhysicalDeviceIDProperties id_properties{};
+    vk::PhysicalDeviceProperties2 selected_properties{};
+    selected_properties.pNext = &id_properties;
+    m_physical_device.getProperties2(&selected_properties);
+    std::string uuid;
+    for (const auto byte : id_properties.deviceUUID) uuid += fmt::format("{:02x}", byte);
+    std::printf("[host]    Vulkan physical device index=%u name=%s uuid=%s\n",
+                selected_physical, selected_properties.properties.deviceName.data(),
+                uuid.c_str());
     m_physical_device.getMemoryProperties(&m_memory_properties);
 
     vk::PhysicalDeviceFeatures available_features{};
@@ -51306,7 +51342,7 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
 
 // With a shader store a restart compiles nothing and creates every pipeline before the first
 // lookup. A damaged record and everything after it are dropped; a stale store starts over.
-void CheckShaderStore(VulkanHarness &vulkan) {
+void CheckShaderStore(VulkanHarness &vulkan, bool retain_cold_lifecycle_only = false) {
   constexpr const char *name = "ShaderStore";
   constexpr uintptr_t base = 0x0000000205000000ull;
   constexpr uint64_t allocation_size = 0x10000;
@@ -51355,9 +51391,12 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     bool operator==(const Session &) const = default;
   };
   // Dispatches the compute program and creates the graphics pipeline.
+  std::unique_ptr<RenderContext> retained_cold;
+  uint32_t session_index = 0;
   const auto run = [&] {
     std::memset(mapped, 0, allocation_size);
-    RenderContext context(vulkan.RuntimeContext(), store);
+    auto context_owner = std::make_unique<RenderContext>(vulkan.RuntimeContext(), store);
+    auto &context = *context_owner;
     auto &pipelines = context.GetPipelineCache();
     Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
     context.InitializeGpu(nullptr);
@@ -51395,6 +51434,10 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     LibKernel::Memory::InstallGpuResources(nullptr);
     session.compiled = PipelineCacheTestAccess::Compiled(pipelines);
     session.pipelines = PipelineCacheTestAccess::Pipelines(pipelines);
+    if (retain_cold_lifecycle_only && session_index == 0) {
+      retained_cold = std::move(context_owner);
+    }
+    ++session_index;
     return session;
   };
   const auto flip = [&](uint64_t offset) {
@@ -51419,6 +51462,16 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   warm.compiled = {};
   Require(name, "warm restart", run() == warm && std::filesystem::file_size(store) == size,
           "a restart compiled a module, created a pipeline late or rewrote the store");
+  if (retain_cold_lifecycle_only) {
+    retained_cold.reset();
+    std::filesystem::remove_all(store.parent_path());
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "output memory release failed");
+    std::printf("[gpu]     %-32s ok (cold context retained)\n", name);
+    return;
+  }
   std::filesystem::resize_file(store, size + 3);
   Require(name, "torn tail", run() == warm && std::filesystem::file_size(store) == size,
           "a torn last record was kept");
@@ -51483,17 +51536,20 @@ void CheckShaderStore(VulkanHarness &vulkan) {
       std::this_thread::yield();
     Require(name, "driver cache thread", deferred && std::filesystem::exists(driver_cache),
             "a due driver cache was written on the creating thread or not at all");
-    std::filesystem::remove(driver_cache);
+    const auto first_driver_size = std::filesystem::file_size(driver_cache);
     PipelineCacheTestAccess::HoldStoreUntilExit(cache);
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/true);
     cache.Save();
-    Require(name, "queued driver cache", std::filesystem::exists(driver_cache),
-            "Save() returned before a queued driver cache write ran");
-    std::filesystem::remove(driver_cache);
+    Require(name, "queued driver cache",
+            std::filesystem::exists(driver_cache) &&
+                std::filesystem::file_size(driver_cache) == first_driver_size,
+            "Save() did not durably replace an existing driver cache");
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/false);
     cache.Save();
-    Require(name, "driver cache at exit", std::filesystem::exists(driver_cache),
-            "Save() returned before the changed driver cache was written");
+    Require(name, "driver cache at exit",
+            std::filesystem::exists(driver_cache) &&
+                std::filesystem::file_size(driver_cache) == first_driver_size,
+            "Save() did not replace the existing driver cache a second time");
   }
   std::filesystem::remove_all(store.parent_path());
   Require(name, "release",
@@ -57781,6 +57837,105 @@ void CheckPm4WaitResume(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", "Pm4WaitResume");
 }
 
+// A waiter at one async-compute queue front must not prevent another queue's release
+// from running, and resuming the waiter must execute its suffix exactly once.
+void CheckCrossQueueReleaseProgress(VulkanHarness &vulkan) {
+  constexpr const char *name = "CrossQueueReleaseProgress";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s("KYTY_STALL_TOPOLOGY", "1");
+#else
+  setenv("KYTY_STALL_TOPOLOGY", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+
+  alignas(8) uint64_t label = 0;
+  uint32_t suffix = 0;
+  const auto address = [](const void *value) {
+    return reinterpret_cast<uint64_t>(value);
+  };
+
+  std::array<uint32_t, 9> waiter{};
+  waiter[0] = KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0);
+  waiter[1] = 0x10u | 3u;
+  waiter[2] = static_cast<uint32_t>(address(&label));
+  waiter[3] = static_cast<uint32_t>(address(&label) >> 32u);
+  waiter[4] = 1;
+  waiter[5] = 0;
+  waiter[6] = UINT32_MAX;
+  waiter[7] = UINT32_MAX;
+  waiter[8] = 25;
+  // Append a visible suffix after the wait to prove the resumed cursor advances once.
+  std::array<uint32_t, 5> suffix_packet{
+      KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0,
+      static_cast<uint32_t>(address(&suffix)),
+      static_cast<uint32_t>(address(&suffix) >> 32u), 0x55aa33ccu};
+  std::vector<uint32_t> waiter_stream(waiter.begin(), waiter.end());
+  waiter_stream.insert(waiter_stream.end(), suffix_packet.begin(), suffix_packet.end());
+
+  std::array<uint32_t, 8> release{};
+  CommandBufferLayout release_buffer{release.data(), release.data() + release.size(),
+                                      release.data(), release.data() + release.size(),
+                                      nullptr, nullptr, 0};
+  const auto *emitted = Agc::AgcCbReleaseMem(
+      reinterpret_cast<Agc::CommandBuffer *>(&release_buffer), 0x28, 0, 0, 0,
+      reinterpret_cast<const volatile Agc::Label *>(&label), 2, 1, 0, 0, 0, 0);
+  Require(name, "release packet", emitted == release.data(),
+          "the release packet was not emitted");
+
+  context.GetGpu().SubmitCompute(0x20, waiter_stream);
+  context.GetGpu().SubmitCompute(0x21, release);
+
+  alignas(4) uint32_t write_label = 0;
+  uint32_t write_suffix = 0;
+  std::array<uint32_t, 12> write_waiter{
+      KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x10u | 3u,
+      static_cast<uint32_t>(address(&write_label)),
+      static_cast<uint32_t>(address(&write_label) >> 32u), 7u, UINT32_MAX, 25u,
+      KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0,
+      static_cast<uint32_t>(address(&write_suffix)),
+      static_cast<uint32_t>(address(&write_suffix) >> 32u), 0x1234abcdu};
+  std::array<uint32_t, 5> write_producer{
+      KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0,
+      static_cast<uint32_t>(address(&write_label)),
+      static_cast<uint32_t>(address(&write_label) >> 32u), 7u};
+  context.GetGpu().SubmitCompute(0x22, write_waiter);
+  context.GetGpu().SubmitCompute(0x23, write_producer);
+
+  alignas(8) uint64_t indirect_label = 0;
+  std::array<uint32_t, 8> indirect_release{};
+  CommandBufferLayout indirect_release_buffer{
+      indirect_release.data(), indirect_release.data() + indirect_release.size(),
+      indirect_release.data(), indirect_release.data() + indirect_release.size(), nullptr,
+      nullptr, 0};
+  Agc::AgcCbReleaseMem(reinterpret_cast<Agc::CommandBuffer *>(&indirect_release_buffer),
+                       0x28, 0, 0, 0,
+                       reinterpret_cast<const volatile Agc::Label *>(&indirect_label),
+                       2, 9, 0, 0, 0, 0);
+  std::array<uint32_t, 4> indirect_root{
+      KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0),
+      static_cast<uint32_t>(address(indirect_release.data())),
+      static_cast<uint32_t>(address(indirect_release.data()) >> 32u),
+      static_cast<uint32_t>(indirect_release.size())};
+  context.GetGpu().SubmitCompute(0x24, indirect_root);
+  context.GetGpu().WaitForIdle();
+  Require(name, "progress", label == 1 && suffix == 0x55aa33ccu,
+          "a blocked queue prevented the producer queue from releasing it");
+  Require(name, "write-data progress", write_label == 7u && write_suffix == 0x1234abcdu,
+          "WRITE_DATA was not represented as a cross-queue producer");
+  Require(name, "indirect release", indirect_label == 9u,
+          "an indirect command span lost its release");
+  const auto ledger = context.GetGpu().StallTopologyString();
+  Require(name, "ledger", ledger.find("release-ledger:") != std::string::npos &&
+              ledger.find("write_data") != std::string::npos &&
+              ledger.find("indirect") != std::string::npos &&
+              ledger.find("mask=0x00000000ffffffff") != std::string::npos,
+          "release ledger omitted WRITE_DATA, indirect spans, or the decoded WAIT mask:\n" +
+              ledger);
+  context.ShutdownGpu();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPm4LodStats(RenderContext &renderer) {
   constexpr const char *name = "Pm4LodStats";
   CommandProcessor processor(renderer, 0);
@@ -58252,6 +58407,16 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--shader-cache-lifecycle-only") == 0) {
+    VulkanHarness vulkan;
+    CheckShaderStore(vulkan, true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--cross-queue-release-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCrossQueueReleaseProgress(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {

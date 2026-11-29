@@ -685,6 +685,7 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 		if (vertex.addr == 0 || size > UINT64_MAX - vertex.addr) {
+			PipelineNoteCorrectnessFailure(CorrectnessFailure::InvalidVertexBinding);
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
 				LOGF("vertex buffer range skipped: binding=%d addr=0x%016" PRIx64
@@ -694,6 +695,7 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 		if (!GuestRange {vertex.addr, 1u}.Valid()) {
+			PipelineNoteCorrectnessFailure(CorrectnessFailure::InvalidVertexBinding);
 			// A descriptor the guest never wrote, or one this stage's SRT decoding misread:
 			// name its fields and the stage so the failing layout can be identified. The
 			// binding is left empty instead of ending the process, so the draw (and the

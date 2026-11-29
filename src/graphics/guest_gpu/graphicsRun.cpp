@@ -332,7 +332,9 @@ static void DumpGpuThreadPhase(uint64_t iterations_delta, uint64_t progress_delt
 	const auto since      = g_gpu_thread_phase_since_ns.load(std::memory_order_relaxed);
 	const auto in_phase_ms = now > since ? (now - since) / 1000000ull : 0;
 	std::printf("--- gpu thread: phase=%s detail=%u in_phase=%llums iters+%llu progress+%llu"
-	            " pm4+%llu compiles+%llu skips=%llu cmds=%llu flips=%llu points=%llu"
+	            " pm4+%llu compiles+%llu skips=%llu semantic=%llu invalid_desc=%llu"
+	            " invalid_vertex=%llu invalid_indirect=%llu spec_caps=%llu dep_timeouts=%llu"
+	            " cmds=%llu flips=%llu points=%llu"
 	            " prefetch_scans=%llu prefetch=%llums process=%llums(peak %llums)"
 	            " last=q%u/type%u/%llums ---\n",
 	            GpuThreadPhaseName(phase),
@@ -343,6 +345,18 @@ static void DumpGpuThreadPhase(uint64_t iterations_delta, uint64_t progress_delt
 	            static_cast<unsigned long long>(completions_delta),
 	            static_cast<unsigned long long>(compiles_delta),
 	            static_cast<unsigned long long>(PipelineSkipCount()),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::SemanticFallback)),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::InvalidDescriptor)),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::InvalidVertexBinding)),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::InvalidIndirectDimensions)),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::SpecializationCap)),
+	            static_cast<unsigned long long>(PipelineCorrectnessFailureCount(
+	                CorrectnessFailure::DependencyTimeout)),
 	            static_cast<unsigned long long>(g_commands_run.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_flip_preps_run.load(std::memory_order_relaxed)),
 	            static_cast<unsigned long long>(g_suspend_points_run.load(std::memory_order_relaxed)),
@@ -609,18 +623,156 @@ std::string GuestGpu::StallQueuesString() {
 	return out;
 }
 
-// FNV-1a over a command buffer (capped): a stall dump compares it with the
+// FNV-1a over a command buffer: a stall dump compares it with the
 // enqueue hash to name a chain the guest rewrote (jump patch, rewind arm, a new
 // frame batch) while the borrowed live span sat queued.
 static uint64_t HashCommandDwords(std::span<const uint32_t> commands) {
-	constexpr uint64_t cap = 65536;
 	uint64_t           hash = 1469598103934665603ull;
-	const auto         count = std::min<uint64_t>(commands.size(), cap);
-	for (uint64_t i = 0; i < count; i++) {
+	for (uint64_t i = 0; i < commands.size(); i++) {
 		hash ^= commands[i];
 		hash *= 1099511628211ull;
 	}
 	return hash;
+}
+
+void GuestGpu::LedgerEnqueue(const Submission& submission) {
+	if (!StallTopologyEnabled()) return;
+	std::lock_guard lock(m_ledger_mutex);
+	LedgerSubmission entry {.sequence = submission.sequence,
+	                        .queue_id = submission.queue_id,
+	                        .type = submission.type,
+	                        .tick = ++m_ledger_tick};
+	if (submission.type == SubmissionType::Commands) {
+		LedgerSpan root {.base = submission.commands.data(),
+		                 .size = static_cast<uint32_t>(submission.commands.size()),
+		                 .hash = HashCommandDwords(submission.commands)};
+		const auto saved = std::min<size_t>(submission.commands.size(), 4096);
+		root.initial.assign(submission.commands.begin(), submission.commands.begin() + saved);
+		entry.spans.push_back(std::move(root));
+	}
+	m_ledger.push_back(std::move(entry));
+	while (m_ledger.size() > 4096) m_ledger.pop_front();
+}
+
+void GuestGpu::LedgerStateChange(uint64_t sequence, LedgerState state, Pm4SuspendReason reason) {
+	if (!StallTopologyEnabled() || sequence == 0) return;
+	std::lock_guard lock(m_ledger_mutex);
+	const auto found = std::ranges::find(m_ledger, sequence, &LedgerSubmission::sequence);
+	if (found != m_ledger.end()) {
+		found->state = state;
+		found->reason = reason;
+		found->tick = ++m_ledger_tick;
+	}
+}
+
+void GuestGpu::LedgerEnterSpan(std::span<const uint32_t> commands, bool indirect) {
+	if (!StallTopologyEnabled() || g_current_submission_seq == 0 || commands.empty()) return;
+	std::lock_guard lock(m_ledger_mutex);
+	const auto found = std::ranges::find(m_ledger, g_current_submission_seq,
+	                                    &LedgerSubmission::sequence);
+	if (found == m_ledger.end()) return;
+	const auto same = std::ranges::find_if(found->spans, [&](const LedgerSpan& span) {
+		return span.base == commands.data() && span.size == commands.size();
+	});
+	if (same != found->spans.end()) return;
+	LedgerSpan span {.base = commands.data(), .size = static_cast<uint32_t>(commands.size()),
+	                 .indirect = indirect, .hash = HashCommandDwords(commands)};
+	const auto saved = std::min<size_t>(commands.size(), 4096);
+	span.initial.assign(commands.begin(), commands.begin() + saved);
+	found->spans.push_back(std::move(span));
+}
+
+void GuestGpu::LedgerObserveWait(uint64_t address, uint64_t value, uint64_t reference,
+	                              uint64_t mask, uint32_t width, uint32_t function) {
+	if (!StallTopologyEnabled() || g_current_submission_seq == 0) return;
+	std::lock_guard lock(m_ledger_mutex);
+	const auto found = std::ranges::find(m_ledger, g_current_submission_seq,
+	                                    &LedgerSubmission::sequence);
+	if (found == m_ledger.end()) return;
+	const uint32_t span = g_current_execution != nullptr && !g_current_execution->m_buffer_stack.empty()
+	                          ? static_cast<uint32_t>(g_current_execution->m_buffer_stack.size() - 1)
+	                          : 0;
+	const uint32_t offset = g_current_execution != nullptr && !g_current_execution->m_buffer_stack.empty()
+	                            ? g_current_execution->m_buffer_stack.back().offset_dw
+	                            : 0;
+	found->waits.push_back({address, value, reference, mask, ++m_ledger_tick, width,
+	                        function, span, offset});
+	while (found->waits.size() > 32) found->waits.pop_front();
+}
+
+void GuestGpu::LedgerObserveWrite(uint64_t address, uint64_t value, uint32_t width, bool release,
+	                              uint64_t sequence, uint32_t queue_id) {
+	if (sequence == 0) sequence = g_current_submission_seq;
+	if (queue_id == UINT32_MAX) queue_id = g_current_queue_id;
+	if (!StallTopologyEnabled() || sequence == 0 || address == 0) return;
+	std::lock_guard lock(m_ledger_mutex);
+	const uint32_t span = g_current_execution != nullptr && !g_current_execution->m_buffer_stack.empty()
+	                          ? static_cast<uint32_t>(g_current_execution->m_buffer_stack.size() - 1)
+	                          : 0;
+	const uint32_t offset = g_current_execution != nullptr && !g_current_execution->m_buffer_stack.empty()
+	                            ? g_current_execution->m_buffer_stack.back().offset_dw
+	                            : 0;
+	auto& history = m_ledger_writes[address];
+	history.push_back({address, value, sequence, ++m_ledger_tick,
+	                   queue_id, width, span, offset, release});
+	while (history.size() > 32) history.pop_front();
+	if (m_ledger_writes.size() > 4096) {
+		auto oldest = m_ledger_writes.begin();
+		for (auto it = m_ledger_writes.begin(); it != m_ledger_writes.end(); ++it) {
+			if (it->second.front().tick < oldest->second.front().tick) oldest = it;
+		}
+		m_ledger_writes.erase(oldest);
+	}
+}
+
+std::string GuestGpu::LedgerString() {
+	if (!StallTopologyEnabled()) return {};
+	std::lock_guard lock(m_ledger_mutex);
+	std::string out = "\n release-ledger:";
+	for (const auto& entry: m_ledger) {
+		const bool has_indirect = std::ranges::any_of(
+		    entry.spans, [](const LedgerSpan& span) { return span.indirect; });
+		if (entry.state == LedgerState::Completed && entry.waits.empty() && !has_indirect) continue;
+		out += fmt::format("\n  seq={} q={} state={} reason={} spans={} tick={}", entry.sequence,
+		                   entry.queue_id, static_cast<uint32_t>(entry.state),
+		                   static_cast<uint32_t>(entry.reason), entry.spans.size(), entry.tick);
+		for (size_t index = 0; index < entry.spans.size(); ++index) {
+			const auto& span = entry.spans[index];
+			const bool live_span = entry.state != LedgerState::Completed &&
+			                       entry.state != LedgerState::Drained;
+			const auto live = live_span ? HashCommandDwords({span.base, span.size}) : span.hash;
+			out += fmt::format("\n    span={} {} base=0x{:016x} size={} hash=0x{:016x}", index,
+			                   span.indirect ? "indirect" : "root",
+			                   reinterpret_cast<uint64_t>(span.base), span.size, live);
+			if (live_span && live != span.hash) {
+				out += " MUTATED";
+				const auto count = std::min<size_t>(span.initial.size(), span.size);
+				uint32_t shown = 0;
+				for (size_t dw = 0; dw < count && shown < 8; ++dw) {
+					if (span.initial[dw] != span.base[dw]) {
+						out += fmt::format(" [{}]:{:08x}->{:08x}", dw, span.initial[dw], span.base[dw]);
+						shown++;
+					}
+				}
+			}
+		}
+		for (const auto& wait: entry.waits) {
+			out += fmt::format("\n    wait addr=0x{:016x} width={} value=0x{:016x} ref=0x{:016x}"
+			                   " mask=0x{:016x} func={} span={}:{} writers:", wait.address,
+			                   wait.width, wait.value, wait.reference, wait.mask, wait.function,
+			                   wait.span, wait.offset);
+			if (const auto writes = m_ledger_writes.find(wait.address); writes != m_ledger_writes.end()) {
+				for (const auto& write: writes->second) {
+					out += fmt::format(" seq={}/q{}/{}=0x{:016x}@{}", write.sequence,
+					                   write.queue_id, write.release ? "release" : "write_data",
+					                   write.value, write.tick);
+				}
+			} else {
+				out += " none";
+			}
+		}
+	}
+	return out;
 }
 
 std::string GuestGpu::StallTopologyString() {
@@ -679,8 +831,44 @@ std::string GuestGpu::StallTopologyString() {
 		uint64_t address = 0;
 		uint64_t data    = 0;
 		size_t   entry   = 0;
+		uint32_t width   = 0;
+		bool     release = false;
 	};
 	std::vector<ReleaseCopy> releases;
+	// First collect every future writer. Correlation below is deliberately a second pass,
+	// so a waiter visited before its producer still names it.
+	for (size_t index = 0; index < entries.size(); ++index) {
+		const auto& entry = entries[index];
+		std::vector<CursorCopy> spans = entry.cursors;
+		if (spans.empty() && entry.root.base != nullptr) spans.push_back(entry.root);
+		for (size_t c = 0; c < spans.size(); ++c) {
+			const auto& cursor = spans[c];
+			const auto size = std::min<uint64_t>(cursor.size, 65536);
+			const bool top = !entry.cursors.empty() && c + 1 == spans.size();
+			for (uint64_t off = top ? cursor.offset : 0; off < size; ++off) {
+				const auto header = cursor.base[off] & ~1u;
+				const auto opcode = (header >> 8u) & 0xffu;
+				if (opcode == Pm4::IT_RELEASE_MEM && off + 7 < size) {
+					const auto data_sel = (cursor.base[off + 2] >> 29u) & 0x7u;
+					if (data_sel == 1u || data_sel == 2u || data_sel == 3u) {
+						const auto address = (cursor.base[off + 3] & ~0x3u) |
+						                     (uint64_t {cursor.base[off + 4]} << 32u);
+						const auto data = cursor.base[off + 5] |
+						                  (uint64_t {cursor.base[off + 6]} << 32u);
+						releases.push_back({address, data, index, data_sel == 1u ? 4u : 8u, true});
+					}
+				} else if (opcode == Pm4::IT_WRITE_DATA && off + 4 < size) {
+					const auto control = cursor.base[off + 1];
+					const auto dst_sel = ((control >> 30u) & 1u) | ((control >> 7u) & 0x1eu);
+					if (dst_sel != 6u) {
+						const auto address = cursor.base[off + 2] |
+						                     (uint64_t {cursor.base[off + 3]} << 32u);
+						releases.push_back({address, cursor.base[off + 4], index, 4u, false});
+					}
+				}
+			}
+		}
+	}
 	std::string              out;
 	if (bringup_flip_preps != 0) {
 		out += fmt::format(" flip_preps_lane={}", bringup_flip_preps);
@@ -719,7 +907,7 @@ std::string GuestGpu::StallTopologyString() {
 					const auto      ref      = wide ? (uint64_t {packet[4]} | (uint64_t {packet[5]} << 32))
 					                               : uint64_t {packet[4]};
 					const auto      mask     = wide ? (uint64_t {packet[6]} | (uint64_t {packet[7]} << 32))
-					                               : uint64_t {packet[6]};
+					                               : uint64_t {packet[5]};
 					wait_address    = (packet[2] & ~uint64_t {align}) |
 					                  (uint64_t {packet[3] & 0x3ffffu} << 32);
 					const auto func = ctrl & 0x7u;
@@ -756,7 +944,6 @@ std::string GuestGpu::StallTopologyString() {
 				const auto address =
 				    (cursor.base[off + 3] & ~0x3u) | (uint64_t {cursor.base[off + 4]} << 32);
 				const auto data = cursor.base[off + 5] | (uint64_t {cursor.base[off + 6]} << 32);
-				releases.push_back({address, data, index});
 				carried++;
 				if (printed < 12) {
 					out += fmt::format("\n  release addr=0x{:016x} data=0x{:016x}", address, data);
@@ -764,15 +951,16 @@ std::string GuestGpu::StallTopologyString() {
 				}
 			}
 		}
-		out += fmt::format("\n  releases carried={} collected={}", carried, releases.size());
+		out += fmt::format("\n  releases carried={} writers collected={}", carried, releases.size());
 		// Name the queued submissions that release what this front waits on.
 		if (entry.front && wait_address != 0) {
 			std::string writers;
 			for (const auto& release: releases) {
 				if (release.address == wait_address) {
-					writers += fmt::format(" q{}[{}]{}", entries[release.entry].queue_id,
+					writers += fmt::format(" q{}[{}]{}({},{})", entries[release.entry].queue_id,
 					                       entries[release.entry].front ? "front" : "behind",
-					                       release.entry == index ? "(self)" : "");
+					                       release.entry == index ? "self" : "other",
+					                       release.release ? "release" : "write_data", release.width);
 				}
 			}
 			out += fmt::format("\n  wait 0x{:016x} released by:{}", wait_address,
@@ -780,7 +968,8 @@ std::string GuestGpu::StallTopologyString() {
 		}
 		out += "\n";
 	}
-	return entries.empty() ? " (no queued commands)" : out;
+	out += LedgerString();
+	return entries.empty() && out.empty() ? " (no queued commands)" : out;
 }
 
 void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
@@ -1019,7 +1208,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	const T value = (reinterpret_cast<uintptr_t>(addr) & (alignof(T) - 1u)) == 0
+	                    ? std::atomic_ref<T>(*const_cast<T*>(addr)).load(std::memory_order_acquire)
+	                    : *addr;
+	if (g_gpu_state != nullptr) {
+		g_gpu_state->LedgerObserveWait(reinterpret_cast<uint64_t>(addr), value, ref, mask,
+		                              sizeof(T), func);
+	}
+	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		if (g_current_execution != nullptr) {
 			g_current_execution->m_suspend_reason = Pm4SuspendReason::WaitRegMem;
 		}
@@ -1080,7 +1276,16 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
-		*output = src[i];
+		if ((reinterpret_cast<uintptr_t>(output) & (alignof(uint32_t) - 1u)) == 0) {
+			std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(output))
+			    .store(src[i], std::memory_order_release);
+		} else {
+			*output = src[i];
+		}
+		if (g_gpu_state != nullptr) {
+			g_gpu_state->LedgerObserveWrite(reinterpret_cast<uint64_t>(output), src[i],
+			                               sizeof(uint32_t), false);
+		}
 		output += !write_one_address;
 	}
 	if (Pm4SuspendTraceEnabled()) {
@@ -1316,6 +1521,7 @@ void GuestGpu::Enqueue(Submission submission) {
 			ScanSubmissionGates(submission.queue_id, submission.commands, 0);
 		}
 	}
+	LedgerEnqueue(submission);
 	// Speculation: copy the span outside the queue lock. The GPU thread later walks it
 	// through a shadow processor and posts the dispatches' compile jobs before execution
 	// reaches them. The copy is bounded; anything larger simply is not speculated.
@@ -1572,6 +1778,7 @@ void GuestGpu::ThreadRun(void* data) {
 			SetGpuThreadPhase(GpuThreadPhase::Process, submission.queue_id);
 			g_current_queue_id       = submission.queue_id;
 			g_current_submission_seq = submission.sequence;
+			gpu->LedgerStateChange(submission.sequence, LedgerState::Selected);
 			return gpu->Process(submission);
 		}();
 		{
@@ -1597,6 +1804,8 @@ void GuestGpu::ThreadRun(void* data) {
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			if (!complete) {
+				gpu->LedgerStateChange(submission.sequence, LedgerState::Suspended,
+				                       submission.execution.m_suspend_reason);
 				if (Pm4SuspendTraceEnabled()) {
 					static std::atomic<uint32_t> requeued {0};
 					if (requeued.fetch_add(1, std::memory_order_relaxed) < 50000) {
@@ -1692,7 +1901,10 @@ void GuestGpu::ThreadRun(void* data) {
 					requeue.insert(requeue.begin() + 1, std::move(submission));
 				}
 				gpu->m_submission_count++;
+				gpu->LedgerStateChange(submission.sequence, LedgerState::Requeued,
+				                       submission.execution.m_suspend_reason);
 			} else {
+				gpu->LedgerStateChange(submission.sequence, LedgerState::Completed);
 				for (auto& queue: gpu->m_queues) {
 					if (!queue.empty()) {
 						queue.front().blocked = false;
@@ -1709,6 +1921,7 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 		}
 		for (auto& point: drained_points) {
+			gpu->LedgerStateChange(point.sequence, LedgerState::Drained);
 			// The suspend point's own processing: age caches and release the filler.
 			SetGpuThreadPhase(GpuThreadPhase::Drain);
 			(void)gpu->Process(point);
@@ -1799,6 +2012,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	EXIT_IF(commands.size() > UINT32_MAX);
 	if (execution.m_buffer_stack.empty() && !commands.empty()) {
 		execution.m_buffer_stack.push_back({commands});
+		if (g_gpu_state != nullptr) g_gpu_state->LedgerEnterSpan(commands, false);
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
@@ -1819,6 +2033,7 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 	EXIT_IF(g_current_execution == nullptr);
 	EXIT_IF(!g_current_execution->m_next_buffer.empty());
 	g_current_execution->m_next_buffer = commands;
+	if (g_gpu_state != nullptr) g_gpu_state->LedgerEnterSpan(commands, true);
 	g_current_execution->m_chain       = chain;
 }
 
@@ -2223,13 +2438,36 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
-	const auto write_label = [this, address](const void* value, uint64_t size) {
+	const auto write_label = [this, address, ledger = g_gpu_state,
+	                          sequence = g_current_submission_seq,
+	                          queue_id = g_current_queue_id](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
-			std::memcpy(address, value, size);
+			if (size == sizeof(uint32_t) && (vaddr & (alignof(uint32_t) - 1u)) == 0) {
+				uint32_t copy;
+				std::memcpy(&copy, value, sizeof(copy));
+				std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(address))
+				    .store(copy, std::memory_order_release);
+			} else if (size == sizeof(uint64_t) && (vaddr & (alignof(uint64_t) - 1u)) == 0) {
+				uint64_t copy;
+				std::memcpy(&copy, value, sizeof(copy));
+				std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(address))
+				    .store(copy, std::memory_order_release);
+			} else {
+				std::memcpy(address, value, size);
+				std::atomic_thread_fence(std::memory_order_release);
+			}
+		} else {
+			std::atomic_thread_fence(std::memory_order_release);
+		}
+		if (ledger != nullptr) {
+			uint64_t recorded = 0;
+			std::memcpy(&recorded, value, size);
+			ledger->LedgerObserveWrite(vaddr, recorded, static_cast<uint32_t>(size), true,
+			                           sequence, queue_id);
 		}
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
@@ -2237,11 +2475,15 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		case 0: break;
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
-			write_label(&value, sizeof(value));
+			GetScheduler().DeferPriorityOperation(
+			    [write_label, value] { write_label(&value, sizeof(value)); });
 			break;
 		}
 		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
-		case 2: write_label(&data, sizeof(data)); break;
+		case 2:
+			GetScheduler().DeferPriorityOperation(
+			    [write_label, data] { write_label(&data, sizeof(data)); });
+			break;
 		case 5: {
 			GetScheduler().Finish();
 			const auto gds = static_cast<uint32_t>(data);

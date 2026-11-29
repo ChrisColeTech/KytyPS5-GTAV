@@ -44,6 +44,11 @@
 #include <vector>
 #include <xxhash.h>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 // graphicsRun.cpp: suspends the PM4 ring executing on the calling thread.
 namespace Libs::Graphics {
 bool SuspendCurrentPm4();
@@ -174,6 +179,7 @@ void PipelineCache::NoteWorkerPipelineCreated() {
 namespace {
 std::atomic<uint64_t> g_compile_count {0};
 std::atomic<uint64_t> g_dispatch_skips {0};
+std::atomic<uint64_t> g_correctness_failures[static_cast<size_t>(CorrectnessFailure::Count)] {};
 }
 
 uint64_t PipelineCompileCount() {
@@ -186,6 +192,20 @@ uint64_t PipelineSkipCount() {
 
 void PipelineNoteSkip() {
 	g_dispatch_skips.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PipelineNoteCorrectnessFailure(CorrectnessFailure failure) {
+	g_correctness_failures[static_cast<size_t>(failure)].fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t PipelineCorrectnessFailureCount(CorrectnessFailure failure) {
+	auto count = g_correctness_failures[static_cast<size_t>(failure)].load(std::memory_order_relaxed);
+	if (failure == CorrectnessFailure::InvalidDescriptor) {
+		count += ShaderRecompiler::IR::InvalidDescriptorCount();
+	} else if (failure == CorrectnessFailure::SemanticFallback) {
+		count += ShaderRecompiler::IR::SemanticFallbackCount();
+	}
+	return count;
 }
 
 } // namespace Libs::Graphics
@@ -230,11 +250,17 @@ bool AwaitDependencyDone(const std::atomic<bool>& done, uint64_t hash, const cha
 	const auto deadline = SteadyNowNs() + cap_ns;
 	while (!done.load(std::memory_order_acquire)) {
 		if (SteadyNowNs() >= deadline) {
+			PipelineNoteCorrectnessFailure(CorrectnessFailure::DependencyTimeout);
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
 				LOGF("!!! async %s wait exceeded inline budget: id=0x%016llx; the frame is "
 				     "advancing without it (KYTY_ASYNC_INLINE_MS)\n",
 				     kind, static_cast<unsigned long long>(hash));
+			}
+			static const bool allow_skip = std::getenv("KYTY_ALLOW_DEPENDENCY_TIMEOUT_SKIP") != nullptr;
+			if (!allow_skip) {
+				EXIT("async %s dependency timed out: id=0x%016llx\n", kind,
+				     static_cast<unsigned long long>(hash));
 			}
 			return false;
 		}
@@ -631,20 +657,22 @@ AsyncCompiler::AsyncCompiler() {
 		}
 	}
 	for (uint32_t i = 0; i < workers; i++) {
-		m_threads.emplace_back([this](std::stop_token stop) { WorkerRun(stop); });
+		m_threads.emplace_back([this, i](std::stop_token stop) { WorkerRun(stop, i); });
 	}
 }
 
-void AsyncCompiler::WorkerRun(std::stop_token stop) {
+void AsyncCompiler::WorkerRun(std::stop_token stop, uint32_t worker_id) {
+	EXIT_IF(worker_id >= m_running.size());
+	auto& running = m_running[worker_id];
 	std::unique_lock lock(m_mutex);
 	// Once stop is requested the wait returns false only when the queue is empty.
 	while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
 		auto job = std::move(m_jobs.front());
 		m_jobs.pop_front();
-		m_running_kind.store(static_cast<uint32_t>(job.tag.kind), std::memory_order_relaxed);
-		m_running_key.store(job.tag.key, std::memory_order_relaxed);
+		running.kind.store(static_cast<uint32_t>(job.tag.kind), std::memory_order_relaxed);
+		running.key.store(job.tag.key, std::memory_order_relaxed);
 		const auto started_ns = SteadyNowNs();
-		m_running_since_ns.store(started_ns, std::memory_order_relaxed);
+		running.since_ns.store(started_ns, std::memory_order_release);
 		m_started.fetch_add(1, std::memory_order_relaxed);
 		lock.unlock();
 		job.job();
@@ -661,8 +689,8 @@ void AsyncCompiler::WorkerRun(std::stop_token stop) {
 			     static_cast<unsigned long long>(elapsed_ns / 1000000ull));
 		}
 		m_finished.fetch_add(1, std::memory_order_relaxed);
-		m_running_since_ns.store(0, std::memory_order_relaxed);
-		m_running_key.store(0, std::memory_order_relaxed);
+		running.since_ns.store(0, std::memory_order_release);
+		running.key.store(0, std::memory_order_relaxed);
 	}
 }
 
@@ -741,14 +769,18 @@ AsyncCompiler::Snapshot AsyncCompiler::GetSnapshot() {
 	snapshot.posted   = m_posted.load(std::memory_order_relaxed);
 	snapshot.started  = m_started.load(std::memory_order_relaxed);
 	snapshot.finished = m_finished.load(std::memory_order_relaxed);
-	snapshot.running_kind =
-	    static_cast<JobKind>(m_running_kind.load(std::memory_order_relaxed));
-	snapshot.running_key = m_running_key.load(std::memory_order_relaxed);
-	const auto since_ns  = m_running_since_ns.load(std::memory_order_relaxed);
-	if (since_ns != 0) {
-		const auto now = SteadyNowNs();
-		snapshot.running_ms =
-		    now > since_ns ? (now - since_ns) / 1'000'000ull : 0;
+	const auto now = SteadyNowNs();
+	for (uint32_t worker = 0; worker < m_running.size(); ++worker) {
+		const auto since_ns = m_running[worker].since_ns.load(std::memory_order_acquire);
+		if (since_ns == 0) continue;
+		const auto running_ms = now > since_ns ? (now - since_ns) / 1'000'000ull : 0;
+		if (snapshot.running_worker == UINT32_MAX || running_ms > snapshot.running_ms) {
+			snapshot.running_worker = worker;
+			snapshot.running_ms = running_ms;
+			snapshot.running_kind =
+			    static_cast<JobKind>(m_running[worker].kind.load(std::memory_order_relaxed));
+			snapshot.running_key = m_running[worker].key.load(std::memory_order_relaxed);
+		}
 	}
 	return snapshot;
 }
@@ -818,24 +850,15 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		skip_dispatch = true;
 		return nullptr;
 	}
-	// Cache friendly: most programs resolve one module per specialization. Callable programs are
-	// different: the guest dispatches the same function code with descriptors that the host
-	// materializes from guest memory the GPU may be rewriting, so the "specialization" drifts
-	// through hundreds of values (parts of it are float payload, not descriptor fields). Each
-	// drift is a byte-distinct module and a multi-second driver compile. Bound the number of
-	// variants kept per function code and reuse the first one after that: the first
-	// materialization is the valid descriptor (the drifting ones are not), and the binding still
-	// uses the draw's freshly materialized snapshot.
+	// A finite cap is a correctness diagnostic, never permission to bind incompatible SPIR-V.
+	// Zero means unlimited and is the default correctness configuration.
 	static const size_t callable_variant_cap = [] {
 		const char* text = std::getenv("KYTY_CALLABLE_VARIANTS");
-		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {8};
+		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {0};
 	}();
-	// Non-callable programs churn too: a GPU-written descriptor table makes the materialized
-	// specialization drift per dispatch for generic shaders. The first materialization is the
-	// valid one; bound the kept variants and reuse it beyond the cap.
 	static const size_t program_variant_cap = [] {
 		const char* text = std::getenv("KYTY_SPEC_VARIANTS");
-		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {32};
+		return text != nullptr ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t {0};
 	}();
 	const auto  current_fc = [&] {
 		if constexpr (HasCalls) {
@@ -862,7 +885,8 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 	}
 	const size_t variant_cap = HasCalls ? callable_variant_cap : program_variant_cap;
-	if (fallback != nullptr && same >= variant_cap) {
+	if (variant_cap != 0 && fallback != nullptr && same >= variant_cap) {
+		PipelineNoteCorrectnessFailure(CorrectnessFailure::SpecializationCap);
 		static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
 		if (progkey_stats) {
 			static std::atomic<uint32_t> logged {0};
@@ -874,7 +898,9 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 				             SpecDiff(fallback->specialization, specialization).c_str());
 			}
 		}
-		return fallback;
+		EXIT("shader specialization cap reached without an exact match: calls=%d same=%zu cap=%zu diff=%s\n",
+		     HasCalls ? 1 : 0, same, variant_cap,
+		     SpecDiff(fallback->specialization, specialization).c_str());
 	}
 	if constexpr (HasCalls) {
 		static const bool progkey_stats = std::getenv("KYTY_PROGKEY_STATS") != nullptr;
@@ -1065,6 +1091,21 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	if (id == 0x3224965707ca2154ull && std::getenv("KYTY_SHADER_MODULE_DUPLICATE") != nullptr) {
+		const auto spirv_hash =
+		    XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
+		LOGF("Shader module duplicate probe: id=0x%016llx words=%zu hash=0x%016llx "
+		     "device=%p dispatch=%p pcode=%p align=%zu thread=%zu\n",
+		     static_cast<unsigned long long>(id), result.spirv.size(),
+		     static_cast<unsigned long long>(spirv_hash),
+		     static_cast<void*>(static_cast<VkDevice>(m_graphics.device)),
+		     reinterpret_cast<void*>(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule),
+		     static_cast<const void*>(result.spirv.data()),
+		     reinterpret_cast<uintptr_t>(result.spirv.data()) & 63u,
+		     std::hash<std::thread::id>{}(std::this_thread::get_id()));
+		const auto duplicate = CompileSPV(result.spirv, m_graphics.device);
+		m_graphics.device.destroyShaderModule(duplicate, nullptr);
+	}
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
 	    .module         = CompileSPV(result.spirv, m_graphics.device),
@@ -1286,13 +1327,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					const auto snapshot = m_async_compiler.GetSnapshot();
 					LOGF("\tFLIPT module wait: hash=0x%016llx state=%s async"
 					     " posted=%llu started=%llu finished=%llu depth=%llu"
-					     " running=%s/0x%016llx for=%llums\n",
+					     " worker=%u running=%s/0x%016llx for=%llums\n",
 					     static_cast<unsigned long long>(m_lookup_key.hash),
 					     AsyncSlotStateName(slot.state.load(std::memory_order_acquire)),
 					     static_cast<unsigned long long>(snapshot.posted),
 					     static_cast<unsigned long long>(snapshot.started),
 					     static_cast<unsigned long long>(snapshot.finished),
 					     static_cast<unsigned long long>(snapshot.depth),
+					     snapshot.running_worker,
 					     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 					     static_cast<unsigned long long>(snapshot.running_key),
 					     static_cast<unsigned long long>(snapshot.running_ms));
@@ -1395,9 +1437,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (posted.fetch_add(1, std::memory_order_relaxed) < 4096) {
 					const auto snapshot = m_async_compiler.GetSnapshot();
 					LOGF("\tFLIPT module post: hash=0x%016llx prefetch=%d depth=%llu"
-					     " running=%s/0x%016llx for=%llums\n",
+					     " worker=%u running=%s/0x%016llx for=%llums\n",
 					     static_cast<unsigned long long>(key.hash), prefetch ? 1 : 0,
 					     static_cast<unsigned long long>(snapshot.depth),
+					     snapshot.running_worker,
 					     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 					     static_cast<unsigned long long>(snapshot.running_key),
 					     static_cast<unsigned long long>(snapshot.running_ms));
@@ -1806,6 +1849,9 @@ void PipelineCache::DumpCacheStats() {
 }
 
 void PipelineCache::WriteDriverCache() const {
+	if (m_driver_cache == nullptr) {
+		return;
+	}
 	const auto           write_start = std::chrono::steady_clock::now();
 	size_t               size = 0;
 	vk::Result           result;
@@ -1864,7 +1910,20 @@ void PipelineCache::WriteDriverCache() const {
 	const bool written = prefix_written == prefix.size() && payload_written == payload.size() && flushed;
 	std::error_code error;
 	if (written) {
+		#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const auto source = temp_path.wstring();
+		const auto destination = m_driver_cache_path.wstring();
+		const bool exists = std::filesystem::exists(m_driver_cache_path, error);
+		error.clear();
+		const BOOL replaced = exists
+		    ? ReplaceFileW(destination.c_str(), source.c_str(), nullptr,
+		                   REPLACEFILE_WRITE_THROUGH, nullptr, nullptr)
+		    : MoveFileExW(source.c_str(), destination.c_str(),
+		                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+		if (replaced == FALSE) error = std::error_code(GetLastError(), std::system_category());
+		#else
 		std::filesystem::rename(temp_path, m_driver_cache_path, error);
+		#endif
 	}
 	if (!written || error) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
@@ -2612,12 +2671,13 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 					const auto snapshot = m_async_compiler.GetSnapshot();
 					LOGF("\tFLIPT graphics-pipeline wait: node=%p async"
 					     " posted=%llu started=%llu finished=%llu depth=%llu"
-					     " running=%s/0x%016llx for=%llums\n",
+					     " worker=%u running=%s/0x%016llx for=%llums\n",
 					     static_cast<const void*>(&pipeline),
 					     static_cast<unsigned long long>(snapshot.posted),
 					     static_cast<unsigned long long>(snapshot.started),
 					     static_cast<unsigned long long>(snapshot.finished),
 					     static_cast<unsigned long long>(snapshot.depth),
+					     snapshot.running_worker,
 					     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 					     static_cast<unsigned long long>(snapshot.running_key),
 					     static_cast<unsigned long long>(snapshot.running_ms));
@@ -2682,10 +2742,11 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 		static std::atomic<uint32_t> posted {0};
 		if (posted.fetch_add(1, std::memory_order_relaxed) < 4096) {
 			const auto snapshot = m_async_compiler.GetSnapshot();
-			LOGF("\tFLIPT graphics-pipeline post: node=%p depth=%llu running=%s/0x%016llx"
+			LOGF("\tFLIPT graphics-pipeline post: node=%p depth=%llu worker=%u running=%s/0x%016llx"
 			     " for=%llums\n",
 			     static_cast<const void*>(&pipeline),
 			     static_cast<unsigned long long>(snapshot.depth),
+			     snapshot.running_worker,
 			     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 			     static_cast<unsigned long long>(snapshot.running_key),
 			     static_cast<unsigned long long>(snapshot.running_ms));
@@ -2803,13 +2864,14 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 					const auto snapshot = m_async_compiler.GetSnapshot();
 					LOGF("\tFLIPT compute-pipeline wait: id=0x%016llx node=%p async"
 					     " posted=%llu started=%llu finished=%llu depth=%llu"
-					     " running=%s/0x%016llx for=%llums\n",
+					     " worker=%u running=%s/0x%016llx for=%llums\n",
 					     static_cast<unsigned long long>(module.id),
 					     static_cast<const void*>(&pipeline),
 					     static_cast<unsigned long long>(snapshot.posted),
 					     static_cast<unsigned long long>(snapshot.started),
 					     static_cast<unsigned long long>(snapshot.finished),
 					     static_cast<unsigned long long>(snapshot.depth),
+					     snapshot.running_worker,
 					     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 					     static_cast<unsigned long long>(snapshot.running_key),
 					     static_cast<unsigned long long>(snapshot.running_ms));
@@ -2845,9 +2907,10 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 		if (posted.fetch_add(1, std::memory_order_relaxed) < 4096) {
 			const auto snapshot = m_async_compiler.GetSnapshot();
 			LOGF("\tFLIPT compute-pipeline post: id=0x%016llx depth=%llu"
-			     " running=%s/0x%016llx for=%llums\n",
+			     " worker=%u running=%s/0x%016llx for=%llums\n",
 			     static_cast<unsigned long long>(module.id),
 			     static_cast<unsigned long long>(snapshot.depth),
+			     snapshot.running_worker,
 			     AsyncKindName(static_cast<uint32_t>(snapshot.running_kind)),
 			     static_cast<unsigned long long>(snapshot.running_key),
 			     static_cast<unsigned long long>(snapshot.running_ms));

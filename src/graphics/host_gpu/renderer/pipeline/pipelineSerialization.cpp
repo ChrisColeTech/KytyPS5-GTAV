@@ -8,10 +8,13 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
 #include <ranges>
+#include <spirv-tools/libspirv.hpp>
+#include <thread>
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -63,13 +66,20 @@ uint64_t BuildStamp() {
 
 // What every record depends on besides its own fields; empty when the build is unknown.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
+	constexpr uint64_t StoreMagic = 0x45524f5453594b4bull; // "KYSTORE"
+	constexpr uint32_t StoreSchema = 3;
 	const auto stamp = BuildStamp();
 	if (stamp == 0) {
 		return {};
 	}
 	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
-	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+	const auto& properties = graphics.GetPhysicalDeviceProperties();
+	IoAll(header, StoreMagic, StoreSchema, stamp, SpirvProfile(graphics), properties.vendorID,
+	      properties.deviceID, properties.driverVersion, properties.apiVersion,
+	      properties.limits.maxComputeSharedMemorySize,
+	      properties.limits.maxComputeWorkGroupInvocations,
+	      properties.limits.maxStorageBufferRange);
+	header.Raw(properties.pipelineCacheUUID, VK_UUID_SIZE);
 	return std::move(header.bytes);
 }
 
@@ -163,7 +173,13 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	if (reusable) {
 		records = records.subspan(header.size());
+		const auto record_bytes = records.size();
 		while (LoadRecord(records)) {
+		}
+		if (!records.empty()) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: damaged tail at byte {} ({} bytes discarded)\n",
+			    header.size() + record_bytes - records.size(), records.size()));
 		}
 	}
 	// A damaged record ends the store; the records before it stay.
@@ -226,6 +242,8 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 }
 
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
+	static std::atomic<uint64_t> record_index {0};
+	const auto index = record_index.fetch_add(1, std::memory_order_relaxed);
 	Frame frame;
 	if (records.size() < sizeof(frame)) {
 		return false;
@@ -253,13 +271,35 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			std::vector<uint8_t>  plan;
 			ShaderModule          module;
 			std::vector<uint32_t> spirv;
+			uint64_t              spirv_hash = 0;
 			IoKey(reader, key);
 			IoAll(reader, plan);
 			IoModule(reader, module);
 			IoAll(reader, spirv);
+			IoAll(reader, spirv_hash);
 			if (!complete()) {
 				return false;
 			}
+			const auto loaded_hash = XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+			spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+			spvtools::ValidatorOptions validator_options;
+			validator_options.SetAllowOffsetTextureOperand(true);
+			if (spirv.empty() || loaded_hash != spirv_hash ||
+			    !validator.Validate(spirv.data(), spirv.size(), validator_options)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Shader cache: rejecting record {} module=0x{:016x} stored_hash=0x{:016x} "
+				    "loaded_hash=0x{:016x}\n", index, module.id, spirv_hash, loaded_hash));
+				return false;
+			}
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: adopting record {} module=0x{:016x} stage={} spirv_words={} "
+			    "spirv_hash=0x{:016x} device={} dispatch={} pcode={} align={} thread={}\n",
+			    index, module.id, static_cast<uint32_t>(module.info.stage), spirv.size(), loaded_hash,
+			    fmt::ptr(static_cast<VkDevice>(m_graphics.device)),
+			    fmt::ptr(reinterpret_cast<const void*>(
+			        VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule)),
+			    fmt::ptr(spirv.data()), reinterpret_cast<uintptr_t>(spirv.data()) & 63u,
+			    std::hash<std::thread::id>{}(std::this_thread::get_id())));
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
 			if (inserted &&
 			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
@@ -308,6 +348,7 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 	IoAll(record, ShaderRecompiler::IR::SaveResourcePlan(program.resource_plan));
 	IoModule(record, module);
 	IoAll(record, spirv);
+	IoAll(record, XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t)));
 	m_store.Append(std::move(record.bytes));
 }
 

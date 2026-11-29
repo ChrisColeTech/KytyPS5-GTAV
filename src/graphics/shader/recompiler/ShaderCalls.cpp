@@ -43,6 +43,7 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	query.blocks.push_back(&block);
 	struct Producer { bool ready = false; std::map<uint32_t, Value> values; };
 	std::map<uint32_t, Producer> producers;
+	bool unsupported_source = false;
 	std::function<Value(uint32_t, uint32_t)> Register;
 	std::function<Value(uint32_t, Value)> Resolve = [&](uint32_t before, Value value) -> Value {
 		value = value.Resolve();
@@ -74,7 +75,10 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 			std::ranges::find(source.calls, crossed, &ShaderSource::Call::instruction)->preserved_registers.set(code);
 		}
 		if (index == UINT32_MAX) {
-			EXIT_IF(code < query.user_data_base || code - query.user_data_base >= query.user_data_count);
+			if (code < query.user_data_base || code - query.user_data_base >= query.user_data_count) {
+				unsupported_source = true;
+				return Value(&block.AppendNewInst(ValueOpcode::UndefU32));
+			}
 			return IREmitter(&block).GetUserData(static_cast<ScalarReg>(code));
 		}
 		auto [entry, inserted] = producers.try_emplace(index);
@@ -111,6 +115,11 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		                     call.src0.reg != call.dst.reg || call.dst.reg >= 105u);
 		for (uint32_t i = 0; i < 2u; ++i) {
 			const auto value = Register(site.instruction, call.src0.reg + i);
+			if (unsupported_source) {
+				source.unsupported_call_pc = call.pc;
+				source.calls.clear();
+				return;
+			}
 			if (!ValidateRuntimeValue(query, value, RuntimeValueType::Integer)) {
 				EXIT_IF(value.Instruction()->GetOpcode() != ValueOpcode::ReadConstBuffer);
 				source.unsupported_call_pc = call.pc;
