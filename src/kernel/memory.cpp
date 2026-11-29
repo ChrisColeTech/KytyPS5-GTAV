@@ -822,6 +822,14 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return TryReadBacking(vaddr, data, size);
 }
 
+bool MayBeGpuWritten(uint64_t vaddr, uint64_t size, uint64_t* generation) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		if (generation != nullptr) *generation = 0;
+		return false;
+	}
+	return GetGpuResources().GetBufferCache().MayBeGpuModified(vaddr, size, generation);
+}
+
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
 	    !Graphics::GuestGpu::IsGpuThread() ||

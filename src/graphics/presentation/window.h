@@ -11,6 +11,9 @@ class Presenter;
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
 void                     WindowRun();
 void                     WindowShutdown();
+// Ends WindowRun's loop like a window close; the process then leaves with `status` (0 default).
+void                     WindowRequestExit(int status);
+[[nodiscard]] int        WindowExitStatus();
 
 // Nits of the display showing the game window; the defaults apply when the host reports none.
 struct DisplayLuminance {

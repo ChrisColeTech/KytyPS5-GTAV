@@ -83,6 +83,9 @@ public:
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	// Thread-safe exact-byte provenance for speculative shader reads. Unlike tracker pages, this
+	// does not classify adjacent bytes as unstable.
+	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size, uint64_t* generation = nullptr) const;
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// Color metadata the GPU found free of the clear keys in `keys` (bits of code >> 5) stays so
@@ -159,6 +162,9 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	mutable std::mutex                                m_gpu_provenance_mutex;
+	RangeSet                                          m_gpu_provenance_ranges;
+	uint64_t                                          m_gpu_provenance_generation = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

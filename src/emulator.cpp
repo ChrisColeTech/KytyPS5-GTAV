@@ -136,7 +136,7 @@ static void Execute(const std::filesystem::path& game_patch) {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();
-	std::quick_exit(0);
+	std::quick_exit(Libs::Graphics::WindowExitStatus());
 }
 
 void Run(const RunOptions& options) {

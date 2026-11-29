@@ -1617,6 +1617,12 @@ static void KYTY_SYSV_ABI KernelDebugRaiseException(int /*c1*/, int /*c2*/) {
 
 static void KYTY_SYSV_ABI exit(int code) {
 	PRINT_NAME();
+	std::printf("Guest libkernel exit: code=%d (0x%08x) caller=0x%016llx tid=%d\n", code,
+	            static_cast<uint32_t>(code),
+	            static_cast<unsigned long long>(
+	                reinterpret_cast<uint64_t>(__builtin_return_address(0))),
+	            PthreadGetthreadid());
+	std::fflush(stdout);
 
 	::exit(code);
 }

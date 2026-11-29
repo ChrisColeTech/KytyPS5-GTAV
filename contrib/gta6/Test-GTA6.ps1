@@ -86,13 +86,14 @@ while (-not $proc.HasExited -and $sw.Elapsed.TotalMinutes -lt $TimeoutMin) {
         [int]$sw.Elapsed.TotalSeconds, $cpu, $shaders, $kytyMb))
     Write-Output $samples[$samples.Count - 1]
 }
-if (-not $proc.HasExited) {
+$timedOut = -not $proc.HasExited
+if ($timedOut) {
     Write-Output "timeout reached; stopping emulator"
     Stop-Process -Id $proc.Id -Force
     Start-Sleep -Seconds 2
 }
 $exitCode = "timeout"
-if ($proc.HasExited) { $exitCode = $proc.ExitCode }
+if (-not $timedOut -and $proc.HasExited) { $exitCode = $proc.ExitCode }
 $sw.Stop()
 
 # ---- Summary -------------------------------------------------------------

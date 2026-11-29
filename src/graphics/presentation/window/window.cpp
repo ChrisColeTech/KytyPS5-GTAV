@@ -136,6 +136,7 @@ struct EventController {
 namespace {
 
 std::unique_ptr<WindowContext> g_window;
+std::atomic<int>               g_exit_status {0};
 Common::Mutex                  g_luminance_mutex;
 DisplayLuminance               g_luminance;
 
@@ -901,6 +902,24 @@ void WindowRun() {
 	g_window->Run();
 	Common::LockGuard lock(g_window->render_context->GetMutex());
 	g_window->render_context->GetPipelineCache().Save();
+}
+
+void WindowRequestExit(int status) {
+	// Same path as the user closing the window: the loop ends, the pipeline cache is saved and
+	// the process leaves through quick_exit with `status` instead of 0.
+	g_exit_status.store(status, std::memory_order_relaxed);
+	SDL_Event event {};
+	event.type = SDL_EVENT_QUIT;
+	if (!SDL_PushEvent(&event)) {
+		LOGF("WindowRequestExit: SDL_PushEvent failed: %s\n", SDL_GetError());
+		if (g_window != nullptr) {
+			g_window->loop.need_exit = true;
+		}
+	}
+}
+
+int WindowExitStatus() {
+	return g_exit_status.load(std::memory_order_relaxed);
 }
 
 void WindowShutdown() {

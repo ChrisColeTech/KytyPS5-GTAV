@@ -21,6 +21,7 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
+#include "loader/guestTransitionRing.h"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,9 @@
 // event flag or condvar the guest waits and the sync edge that went silent.
 namespace Loader {
 void KytyDumpGuestSyncDiagnostics();
+bool KytyTryReadGuestMemory(uint64_t address, void* data, uint64_t size);
+void KytyDumpTransitionSnapshot(uint64_t heartbeat_stopped_ns, bool heartbeat_valid,
+                                uint64_t heartbeat, const char* trigger);
 } // namespace Loader
 
 namespace Libs::Graphics {
@@ -375,9 +379,24 @@ static void DumpGpuThreadPhase(uint64_t iterations_delta, uint64_t progress_delt
 	std::fflush(stdout);
 }
 
+// Sustained idle before the one-shot transition snapshot; an early-stop threshold
+// (KYTY_GTA6_EARLY_STOP_IDLE_S) replaces it so the exit snapshot is the only one.
+// KYTY_GTA6_PAUSE_SNAPSHOT_S additionally snapshots once when the heartbeat alone has been
+// still that long (the host GPU may be busy compiling meanwhile).
+static Loader::TransitionIdleConfig TransitionIdleConfigFromEnv() {
+	Loader::TransitionIdleConfig config;
+	const auto early_stop = Loader::TransitionRingEarlyStopSeconds();
+	config.early_stop_after_ns = static_cast<uint64_t>(early_stop) * 1000000000ull;
+	config.snapshot_after_ns =
+	    early_stop != 0 ? config.early_stop_after_ns : 6ull * 1000000000ull;
+	config.pause_after_ns =
+	    static_cast<uint64_t>(Loader::TransitionRingPauseSnapshotSeconds()) * 1000000000ull;
+	return config;
+}
+
 static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 #ifdef _WIN32
-	if (!GpuWatchdogEnabled()) {
+	if (!GpuWatchdogEnabled() && !Loader::TransitionRingEnabled()) {
 		return;
 	}
 	uint64_t last_iterations = 0;
@@ -388,6 +407,21 @@ static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 	int      dumps           = 0;
 	int      progress_dumps  = 0;
 	int      loading_dumps    = 0;
+	const bool timeline = std::getenv("KYTY_PROGRESS_TIMELINE") != nullptr;
+	uint32_t timeline_samples = 0;
+	uint64_t timeline_iterations = 0, timeline_progress = 0, timeline_completions = 0,
+	         timeline_compiles = 0;
+	uint64_t timeline_heartbeat = 0, timeline_heartbeat_change_ns = 0;
+	bool timeline_heartbeat_valid = false;
+	// GTA VI idle-transition snapshot (KYTY_GTA6_TRANSITION_RING): one bounded dump at the
+	// first sustained stop of heartbeat, guest submissions and host work, then the optional
+	// early stop (KYTY_GTA6_EARLY_STOP_IDLE_S). The ring is filled by the loader thunks and
+	// Enqueue; nothing here runs unless the ring is enabled.
+	const bool transition_ring = Loader::TransitionRingEnabled();
+	Loader::TransitionIdleTracker idle_tracker(TransitionIdleConfigFromEnv());
+	uint64_t transition_iterations = 0, transition_progress = 0, transition_completions = 0;
+	uint64_t transition_compiles = 0, transition_flips = 0;
+	bool transition_have_previous = false;
 	for (;;) {
 		if (gpu->IsStopping()) {
 			return;
@@ -397,6 +431,74 @@ static void GpuWatchdogRun(GuestGpu* gpu, void* native_handle) {
 		const auto progress    = g_gpu_progress.load(std::memory_order_relaxed);
 		const auto completions = g_pm4_completions.load(std::memory_order_relaxed);
 		const auto compiles    = PipelineCompileCount();
+		if (transition_ring) {
+			uint64_t heartbeat = 0;
+			const bool valid = Loader::KytyTryReadGuestMemory(Loader::Gta6HeartbeatAddress,
+			                                                  &heartbeat, sizeof(heartbeat));
+			const auto flips = g_flip_preps_run.load(std::memory_order_relaxed);
+			const bool busy = !transition_have_previous || iterations != transition_iterations ||
+			                  progress != transition_progress || completions != transition_completions ||
+			                  compiles != transition_compiles || flips != transition_flips ||
+			                  gpu->HasQueuedWork();
+			transition_have_previous = true;
+			transition_iterations = iterations;
+			transition_progress = progress;
+			transition_completions = completions;
+			transition_compiles = compiles;
+			transition_flips = flips;
+			const auto event = idle_tracker.Update(Common::SteadyNs(), valid, heartbeat, busy,
+			                                       Loader::TransitionRingAgcTotal());
+			if (event != Loader::TransitionIdleTracker::Event::None &&
+			    Loader::TransitionSnapshotClaim()) {
+				Loader::KytyDumpTransitionSnapshot(
+				    idle_tracker.QuietHeldNs(), valid, heartbeat,
+				    event == Loader::TransitionIdleTracker::Event::Pause
+				        ? "pause"
+				        : (event == Loader::TransitionIdleTracker::Event::EarlyStop ? "early-stop"
+				                                                                   : "idle"));
+			}
+			if (event == Loader::TransitionIdleTracker::Event::EarlyStop) {
+				std::printf("--- GTA6 EARLY STOP: idle for %" PRIu64 "ms "
+				            "(KYTY_GTA6_EARLY_STOP_IDLE_S=%u); exiting with status 0x%04x ---\n",
+				            idle_tracker.IdleHeldNs() / 1000000ull,
+				            Loader::TransitionRingEarlyStopSeconds(),
+				            static_cast<unsigned>(Loader::TransitionEarlyStopExitStatus));
+				std::fflush(stdout);
+				Libs::Graphics::WindowRequestExit(Loader::TransitionEarlyStopExitStatus);
+				return;
+			}
+		}
+		if (timeline) {
+			uint64_t heartbeat = 0;
+			const auto valid = Loader::KytyTryReadGuestMemory(
+			    Loader::Gta6HeartbeatAddress, &heartbeat, sizeof(heartbeat));
+			if (valid && (!timeline_heartbeat_valid || heartbeat != timeline_heartbeat)) {
+				timeline_heartbeat = heartbeat;
+				timeline_heartbeat_change_ns = Common::SteadyNs();
+			}
+			timeline_heartbeat_valid = valid;
+		}
+		if (timeline && (++timeline_samples % 15u) == 0u) {
+			const auto heartbeat_age_ms = timeline_heartbeat_valid && timeline_heartbeat_change_ns != 0
+			                                  ? (Common::SteadyNs() - timeline_heartbeat_change_ns) / 1000000ull
+			                                  : 0;
+			std::printf("--- progress timeline: heartbeat=%s0x%016llx unchanged=%llums iters+%llu progress+%llu "
+			            "pm4+%llu compiles+%llu queues:%s---\n",
+			            timeline_heartbeat_valid ? "" : "unreadable/",
+			            static_cast<unsigned long long>(timeline_heartbeat),
+			            static_cast<unsigned long long>(heartbeat_age_ms),
+			            static_cast<unsigned long long>(iterations - timeline_iterations),
+			            static_cast<unsigned long long>(progress - timeline_progress),
+			            static_cast<unsigned long long>(completions - timeline_completions),
+			            static_cast<unsigned long long>(compiles - timeline_compiles),
+			            gpu->StallQueuesString().c_str());
+			DumpGpuThreadPhase(iterations - timeline_iterations, progress - timeline_progress,
+			                   completions - timeline_completions, compiles - timeline_compiles);
+			timeline_iterations = iterations;
+			timeline_progress = progress;
+			timeline_completions = completions;
+			timeline_compiles = compiles;
+		}
 		if (iterations != last_iterations && compiles != last_compiles &&
 		    (progress != last_progress || completions != last_completions)) {
 			stalled_samples = 0;
@@ -623,6 +725,20 @@ std::string GuestGpu::StallQueuesString() {
 	return out;
 }
 
+bool GuestGpu::HasQueuedWork() {
+	// The lock is held only for the few instructions of an enqueue or pick; treat that as busy.
+	if (!m_queue_mutex.TryLock()) {
+		return true;
+	}
+	bool busy = m_submission_count != 0 || m_processing ||
+	            m_pending_commands.load(std::memory_order_acquire) != 0 || !m_flip_preps.empty();
+	for (const auto& queue: m_queues) {
+		busy = busy || !queue.empty();
+	}
+	m_queue_mutex.Unlock();
+	return busy;
+}
+
 // FNV-1a over a command buffer: a stall dump compares it with the
 // enqueue hash to name a chain the guest rewrote (jump patch, rewind arm, a new
 // frame batch) while the borrowed live span sat queued.
@@ -641,7 +757,8 @@ void GuestGpu::LedgerEnqueue(const Submission& submission) {
 	LedgerSubmission entry {.sequence = submission.sequence,
 	                        .queue_id = submission.queue_id,
 	                        .type = submission.type,
-	                        .tick = ++m_ledger_tick};
+	                        .tick = ++m_ledger_tick,
+	                        .provenance = submission.provenance};
 	if (submission.type == SubmissionType::Commands) {
 		LedgerSpan root {.base = submission.commands.data(),
 		                 .size = static_cast<uint32_t>(submission.commands.size()),
@@ -729,13 +846,19 @@ std::string GuestGpu::LedgerString() {
 	if (!StallTopologyEnabled()) return {};
 	std::lock_guard lock(m_ledger_mutex);
 	std::string out = "\n release-ledger:";
+	size_t ledger_index = 0;
 	for (const auto& entry: m_ledger) {
+		const bool recent = ledger_index++ + 8u >= m_ledger.size();
 		const bool has_indirect = std::ranges::any_of(
 		    entry.spans, [](const LedgerSpan& span) { return span.indirect; });
+		if (entry.state == LedgerState::Completed && !recent) continue;
 		if (entry.state == LedgerState::Completed && entry.waits.empty() && !has_indirect) continue;
-		out += fmt::format("\n  seq={} q={} state={} reason={} spans={} tick={}", entry.sequence,
+		out += fmt::format("\n  seq={} q={} state={} reason={} spans={} tick={}"
+		                   " guest_tid={} caller=0x{:016x} api={} packet=0x{:016x}", entry.sequence,
 		                   entry.queue_id, static_cast<uint32_t>(entry.state),
-		                   static_cast<uint32_t>(entry.reason), entry.spans.size(), entry.tick);
+		                   static_cast<uint32_t>(entry.reason), entry.spans.size(), entry.tick,
+		                   entry.provenance.guest_thread, entry.provenance.caller,
+		                   entry.provenance.api, entry.provenance.packet);
 		for (size_t index = 0; index < entry.spans.size(); ++index) {
 			const auto& span = entry.spans[index];
 			const bool live_span = entry.state != LedgerState::Completed &&
@@ -1050,6 +1173,10 @@ void GuestGpu::RunPrefetch() {
 }
 
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
+	Submit(commands, SubmitProvenance {});
+}
+
+void GuestGpu::Submit(std::span<const uint32_t> commands, SubmitProvenance provenance) {
 	if (commands.empty()) {
 		return;
 	}
@@ -1057,10 +1184,16 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
 	submission.commands = commands;
+	submission.provenance = provenance;
 	Enqueue(std::move(submission));
 }
 
 void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
+	SubmitCompute(queue, commands, SubmitProvenance {});
+}
+
+void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands,
+	                         SubmitProvenance provenance) {
 	EXIT_IF(commands.empty());
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
@@ -1070,6 +1203,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+	submission.provenance = provenance;
 	Enqueue(std::move(submission));
 }
 
@@ -1508,6 +1642,14 @@ static void ScanSubmissionGates(uint32_t queue_id, std::span<const uint32_t> com
 void GuestGpu::Enqueue(Submission submission) {
 	static std::atomic<uint64_t> next_sequence {0};
 	submission.sequence = next_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (Loader::TransitionRingEnabled() && submission.type == SubmissionType::Commands) {
+		Loader::TransitionRingRecordAgc(
+		    submission.queue_id >= ComputeQueueBase ? Loader::TransitionRingKind::AgcAcb
+		                                            : Loader::TransitionRingKind::AgcDcb,
+		    submission.provenance.api, submission.queue_id, submission.sequence,
+		    submission.provenance.guest_thread, submission.provenance.caller,
+		    submission.provenance.packet, reinterpret_cast<uint64_t>(submission.commands.data()));
+	}
 	if (StallTopologyEnabled() && submission.type == SubmissionType::Commands) {
 		submission.hash_enqueue = HashCommandDwords(submission.commands);
 	}
@@ -2438,13 +2580,12 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
-	const auto write_label = [this, address, ledger = g_gpu_state,
+	const auto write_label = [renderer = &m_renderer, address, ledger = g_gpu_state,
 	                          sequence = g_current_submission_seq,
 	                          queue_id = g_current_queue_id](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
+		auto&      buffers = renderer->GetBufferCache();
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
-		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			if (size == sizeof(uint32_t) && (vaddr & (alignof(uint32_t) - 1u)) == 0) {
 				uint32_t copy;
@@ -2470,19 +2611,38 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			                           sequence, queue_id);
 		}
 	};
+	const auto publish_label = [this, address, write_label](const void* value, uint64_t size) {
+		const auto vaddr = reinterpret_cast<uint64_t>(address);
+		auto& buffers = m_renderer.GetBufferCache();
+		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+			// The label overlaps producer bytes. Complete and download that exact range on the
+			// GPU thread, then publish after it; a deferred callback cannot initiate readback.
+			buffers.ReadMemory(vaddr, size);
+			write_label(value, size);
+			return;
+		}
+		if (size == sizeof(uint32_t)) {
+			uint32_t copy;
+			std::memcpy(&copy, value, sizeof(copy));
+			GetScheduler().DeferPriorityOperation(
+			    [write_label, copy] { write_label(&copy, sizeof(copy)); });
+		} else {
+			uint64_t copy;
+			std::memcpy(&copy, value, sizeof(copy));
+			GetScheduler().DeferPriorityOperation(
+			    [write_label, copy] { write_label(&copy, sizeof(copy)); });
+		}
+	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {
 		case 0: break;
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
-			GetScheduler().DeferPriorityOperation(
-			    [write_label, value] { write_label(&value, sizeof(value)); });
+			publish_label(&value, sizeof(value));
 			break;
 		}
 		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
-		case 2:
-			GetScheduler().DeferPriorityOperation(
-			    [write_label, data] { write_label(&data, sizeof(data)); });
+		case 2: publish_label(&data, sizeof(data));
 			break;
 		case 5: {
 			GetScheduler().Finish();

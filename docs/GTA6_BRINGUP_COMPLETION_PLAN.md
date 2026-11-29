@@ -685,3 +685,437 @@ Remaining executable action: trace the guest-side owner that should enqueue the 
 `0x0000001055c00200`, beginning with the two missing video-out event triggers and guest event
 waiters in `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-070908\crash-report.txt`. Do not rewrite PM4
 queue ordering or add RPF9 support without that producer evidence.
+
+## 15. Video-out Provenance Correction and Moved Blocker (2026-11-29)
+
+The “two missing video-out triggers” interpretation was disproved. Bounded lifecycle history in
+`D:\Projects\KytyPS5-GTAV\src\graphics\presentation\videoOut.cpp` records request ID, group, bus,
+buffer index, source, state, and transitions through reserve, prepare, completion, not-due pacing,
+presentation/trigger, replacement, and cancellation. At
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-080826\stdout.log:68`, requests 1565 and 1566 were both
+`Ready`; request 1565 was explicitly `not-due`, request 1564 had just been
+`presented-triggered`, cancellation was zero, and `last_flip_age=29ms`. Thus
+`requests=1566`, `completes=1566`, `flips=1564`, `triggers=1564` is correct: completion means GPU
+preparation is ready, while a flip event is delivered only when vblank pacing presents it.
+
+`D:\Projects\KytyPS5-GTAV\_Build\gta6\shader_recompiler_compute_tests.exe --flip-rate-only`
+now asserts exact request/completion/presentation-trigger parity and an empty lifecycle queue after
+delivery. It passed on explicit GPU 1 with log
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\flip-lifecycle-gpu1-explicit.log`.
+
+The later run `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-081219` progressed to 152 compute shaders
+and 7,499 presented flips/triggers. It exposed a real host deadlock: the GPU thread waited in
+`CommandScheduler::WaitPriorityOperations`, while a deferred RELEASE_MEM callback wrote directly
+to an overlapping GPU-dirty protected range, faulted, and attempted readback from the priority
+callback. Symbolized host frames include `BufferCache::ReadMemory`,
+`BufferCache::DownloadBufferMemory`, `CommandScheduler::WaitPriorityOperations`, and
+`RenderContext::HandleFault`.
+
+The smallest fix is in
+`D:\Projects\KytyPS5-GTAV\src\graphics\guest_gpu\graphicsRun.cpp`: a release label overlapping
+GPU-dirty producer bytes now completes and reads back that exact range on the GPU thread, then
+publishes the label. A non-overlapping label remains a tick-bound deferred callback and uses the
+backing alias, avoiding unrelated downloads. Existing `GpuCommandLane` coverage proves overlapping,
+adjacent, and clean label behavior; it passed on GPU 1 at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\gpu-command-lane-release-label-gpu1.log`.
+Cross-queue release also passed at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\cross-queue-release-overlap-fix-gpu1.log`.
+
+The post-fix run `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-083425` no longer shows the terminal
+host GPU/readback deadlock and reached 145 compute shaders, but the guest watchdog fired at 422
+seconds. The current uniquely evidenced blocker is guest dependency event
+`dependency@0x100242fa040`: 66 waits, 65 signals, waiter thread 15, wait caller
+`0x0000000908481d3e`, last signal caller `0x00000009008de915`, signal thread 7. Presentation and
+all correctness counters remain clean. This is now the next producer edge to trace; it is not a
+video-out notification loss and must not be bypassed by injecting a signal or widening the
+watchdog.
+
+## 16. Dependency Generation Correction and Current Limit (2026-11-29)
+
+The `dependency@0x100242fa040` count difference is also not a missing signal. In
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-083425\stdout.log`, the first snapshot reports 66 waits
+and 65 signals; the later snapshot reports 67 waits and 66 signals. The producer did signal the
+66th generation and thread 15 immediately consumed it and entered generation 67. A sibling work
+dependency shows the same steady-state `N` waits / `N-1` signals pattern at 99,091/99,090.
+
+Disassembly of guest continuation `0x00000009008de915` from
+`E:\Games\PS5\GTA6-Kyty-run\_Dump_guest_image.bin` shows a lock-free ring insertion followed by a
+wakeup call: it reserves a slot with `lock cmpxchg`, stores the work-item pointer, publishes the slot
+sequence, updates worker accounting, calls the wake routine, and continues at `0x00000009008de915`.
+It is a normal work-queue producer, not evidence that event-flag clear/generation semantics lost a
+transition. No signal injection or event-flag semantic change is justified.
+
+The bounded video-out lifecycle diagnostics and release-label overlap fix were retained. The GPU 1
+flip parity test passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\flip-lifecycle-gpu1-explicit.log`; overlapping,
+adjacent, and clean RELEASE_MEM behavior passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\gpu-command-lane-release-label-gpu1.log`; and
+cross-queue release passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\cross-queue-release-overlap-fix-gpu1.log`.
+
+The warm run `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-081219` reached 152 compute shaders and
+7,499 parity-correct flips/triggers before timing out. The post-overlap-fix run
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-083425` reached 145 compute shaders and then hit the
+guest sentinel at `0x0000000908bd3a40` after 422 seconds. It has no terminal host GPU/readback
+deadlock, no video event mismatch, and zero correctness counters. The current limit is therefore
+the guest render-heartbeat watchdog after upstream game work stops; the retained diagnostics do not
+yet identify a single missing emulator producer. Further work must map the guest heartbeat owner
+and the last completed work item rather than treating an actively consumed dependency generation
+as missing.
+
+## 17. Heartbeat Ownership, Provenance, and Fresh Runs (2026-11-29)
+
+`D:\Projects\KytyPS5-GTAV\contrib\gta6\find_guest_memory_refs.py` proves that heartbeat
+`0x000000090e0e75d0` is a native-clock timestamp, not a counter. The watchdog reads it at
+`0x000000090847c38e`, `0x000000090847c431`, and `0x000000090847c4be`, and resets its countdown
+whenever the value changes. All six non-watchdog writers store the return from
+`0x0000000908f665c0`: `0x0000000901a1d802`, `0x0000000901a1da08`,
+`0x00000009021d15d1`, `0x00000009021d168e`, `0x00000009021d17e8`, and
+`0x00000009021d197f`. The first pair brackets the render/update routine beginning at
+`0x0000000901a1d7f0`; the other four are progress points in the service routine beginning at
+`0x00000009021d14a0`. The retained `083425` log predates writer provenance, so it cannot prove
+which site wrote last.
+
+AGC ledger records now include guest thread, caller, API kind, packet pointer, root command span,
+PM4 sequence, indirect spans, waits, releases, and completion state. Fresh runs identify graphics
+DCBs as thread 19/caller `0x00000009000b4916` and compute ACBs including caller
+`0x0000000908524e80`. Run `20261129-092417` captured graphics sequence 2751 selected with 179
+entered spans while queues 17/25/33/41 waited on frame-batch generation `0x630`; its GPU stack was
+in `AwaitDependencyDone()`/`PipelineCache::PrepareComputePipeline()`, an active cold compile wait.
+
+Stall output previously printed all 4,096 retained completed indirect submissions and their
+wait/write cross-products. It now prints every live submission plus the eight most recent completed
+submissions. A separate deterministic failure showed that one bounded formatted-store table could
+mix `k32UInt` and `k32Float` candidates. Materialization now enforces one table-local format while
+continuing to ignore destination swizzle for store-only resources. The new format/stride checks
+pass, but the full resource-tracking executable still fails later because one unproved
+induction/indexed-byte-offset construction is accepted; no pass is claimed.
+
+| Run | Result |
+|---|---|
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-091551` | VS83/PS91/CS326; active compile wait; pre-bound ledger produced 338,862 lines; `0xCFFFFFFF`. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-092417` | VS84/PS96/CS396 at 480 s; zero correctness counters; `0xCFFFFFFF`. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-093302` | Warm, 2,144 parity-correct flips; clean exit 0; no gameplay. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-093704` | Warm, no topology; post-title `0xCFFFFFFF`; no exception record. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-094024` | No driver-cache save; same result, disproving save as cause. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-094450` | Exit hooks added; same result without a guest exit call. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-094539` | Graphics-debug isolation progressed to VS12/PS19/CS50 and clean debug completion. |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-094840` | Shader store and driver-cache save disabled; same post-title status. |
+
+GPU 1 UUID `285dfebd-3dbd-1210-0b4c-3568ba99b1dc`: AGC 17/17, resource materialization,
+PM4 wait, and cross-queue release pass. Resource tracking fails at the later proof case described
+above. The broad GPU-command-lane fixture still
+reaches an older graphics interrupt assertion that assumes immediate label publication and is not
+claimed passing. Gameplay was not reached. The post-title `0xCFFFFFFF` has no emulator exception,
+guest exit-export call, or Windows 4101/14 reset event and is avoided by graphics-debug mode; that
+is not enough evidence to classify it as an external blocker.
+
+## 18. Upstream/Fork Shader Attribution Execution (2026-11-29)
+
+The phase-attribution subset of ViniciusDean `16f6f9b195cec67864dab3aa76a456f634d97003`
+was manually adapted to the local multi-worker architecture. `KYTY_SHADER_ATTRIBUTION=1` enables it;
+`KYTY_SHADER_ATTRIBUTION_MS` defaults to 100 ms, and output is capped at 4,096 records. Each
+`SHADER_ATTR` record carries program/module key, specialization and resource-plan fingerprints,
+stage, worker, queued/running/completed state, speculative/required provenance, queue, translation,
+IR/pass, SPIR-V emission, `vkCreateShaderModule`, pipeline and total dependency time, words,
+callable/store status, resolved jump-table/target count and fallback, guarded-load count,
+selection-merge/Phi density, and Wave64 mode. The deterministic selector
+`D:\Projects\KytyPS5-GTAV\_Build\gta6\shader_recompiler_compute_tests.exe --shader-attribution-only`
+passes; log: `C:\Users\RISKYB~1\AppData\Local\Temp\opencode\shader-attribution-upstream-plan-final.log`.
+
+The cache before the experiment was preserved at
+`E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\bringup-baselines\20261129-upstream-plan-pre-cold`.
+The original `E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\bringup-baselines\20261129-043824`
+was not changed. Final-build captures used explicit `--gpu 1` through
+`D:\Projects\KytyPS5-GTAV\contrib\gta6\Test-GTA6.ps1`:
+
+| Run | Cache/result | Objective attribution |
+|---|---|---|
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-104621` | Cold cache; clean guest exit 0 at 105 s; VS86/PS104/CS358/GS6; no gameplay. The requested 10-minute duration was impossible because the title exited normally. | Largest individual modules included `055fccb4f4a3e6f5` (172,931 words, 1,626 ms pipeline), `65d95f5537ed2638` (455,896 words, 437 ms translation), `e031a96c0f46c064` (401,324 words, 371 ms translation), and `21214b48a86d7fd2` (829,704 words, 219 ms translation/76 ms pipeline). |
+| `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-104815` | Warm, same executable/settings; reached the 601 s harness boundary, VS28/PS316/CS1616/GS20; no gameplay or recorded fault. | Cumulative critical path is queue dominated: `6b9b828b7839bce1` 188 jobs/5,201,746 ms total wait/5,170,194 ms queue; `f961da553770ac00` 113/2,136,793/2,118,483; `7fac7b0bddae63f0` 75/1,908,667/1,901,021; `3f97a6871acd6fda` 90/1,809,279/1,799,114; `f372dca14e2f91f5` 165/1,638,860/1,552,115. These are speculative compute-pipeline variants, not giant module translation. The largest execution-required module was `f372d3a2c0cf514a`: 495,625 words, 568 ms translation, 45 ms IR, 71 ms emission, 1 ms module creation, 845 guarded loads, 1,361 selection merges and 6,278 Phi nodes. |
+
+No captured attribution record had a resolved jump table (`jump_tables=0`), so PR #1978 was not
+applicable and no structurization code was ported or A/B claimed. PR #1977 is shape-applicable to
+some large modules, but not to the dominant cumulative phase: queue delay from speculative pipeline
+variants exceeds translation/emission by orders of magnitude. Because #1977 speculates memory reads
+and the captured dominant problem is scheduling/provenance, it was not ported and no fabricated A/B
+number is reported. The evidence instead makes stale speculative specialization/pipeline suppression
+from ViniciusDean `3f68a2830c820436726a8399344f315a145d2021` the next experiment; it was not rushed into
+this run without the required GPU-written provenance plumbing. Exact execution jobs were not
+materially queued in the cold capture, so GPU-thread stealing from `ff53d199962daf3a8405c9c54dc9a1781d0ffe31`
+was not implemented.
+
+The harness now preserves `timeout` after its own `Stop-Process` rather than replacing it with
+`0xCFFFFFFF`. The stale graphics interrupt test was updated for deferred label publication. The
+original bounded formatted-store induction/indexed-byte-offset assertion now distinguishes strict
+finite proof from the safe runtime-decoded indirect-buffer path. Homogeneous runtime descriptor
+tables validate format/stride/swizzle table-locally, and oversized affine descriptor tables receive
+a no-read preflight.
+
+Final verification is not accepted. `resource_materialization_tests.exe` and
+`--shader-attribution-only` pass, and `git diff --check` passes. Full resource tracking reaches a
+later packed-material selector failure at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\resource-tracking-final-attempt2.log`.
+The broad GPU-command-lane selector advances beyond the old immediate-publication assertions but
+then faults in its storage-readback fixture; evidence is
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\gpu-command-lane-upstream-plan-final.log`.
+These are local test blockers, not external blockers. No #1978/#1977 lowering or speculative queue
+policy change is retained, and gameplay was not reached.
+
+## 19. Provenance Suppression and Queue-Coalescing Follow-up (2026-11-29)
+
+The conditional follow-up from ViniciusDean
+`3f68a2830c820436726a8399344f315a145d2021` is implemented without its GTA V layout floors or
+title constants. `BufferCache` now mirrors exact GPU-dirty byte ranges behind a thread-safe
+provenance lock and monotonically increasing generation. `LibKernel::Memory::MayBeGpuWritten`
+exposes that exact query to speculative shader materialization. A speculative SRT/descriptor read
+records the exact unstable range and declines module compilation before SPIR-V/module/pipeline work;
+execution uses the existing authoritative GPU-thread readback path and is never suppressed.
+Adjacent bytes do not match. RELEASE_MEM/readback removes the exact dirty range and makes it
+eligible again.
+
+The same investigation proved a second queue defect. When execution encountered a still-running
+speculative `ProgramKey`, the old path erased its slot and posted an execution duplicate while the
+old job continued and immediately chained a compute pipeline. Prefetch also posted pipelines for
+already-cached modules before execution validated their specialization. The retained default-on
+`KYTY_STABLE_SPECULATION` policy now keeps one owner until validation, compares the full
+specialization/resource plan before adoption, and creates a compute pipeline only after execution
+adopts or requests the module. `KYTY_STABLE_SPECULATION=0` exists only for the measured A/B.
+No incompatible specialization is coalesced.
+
+Deterministic coverage is in
+`D:\Projects\KytyPS5-GTAV\tests\ShaderRecompilerComputeTests.cpp`: exact overlapping, adjacent,
+clean and post-readback provenance on GPU 1; deferred label lifetime; stable/unstable/changed
+specialization adoption; and execution-required worker accounting. The full broad selector passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\gpu-command-lane-lifetime-fixed.log`.
+The storage-readback crash was a test-owned lifetime bug: a stack label left scope while deferred
+RELEASE_MEM still held its address. The label now lives through priority completion and the test no
+longer assumes immediate publication.
+
+The resource regression was a production/test architecture mismatch. GPU-indexed packed formatted
+stores now intentionally use the strict runtime-decoded `IndirectBuffer` path, so the host performs
+zero mutable candidate reads. The old test incorrectly required three finite-specialization reads.
+It now requires explicit `IndirectBuffer`, no planning-only descriptor reads, and no accidental
+finite candidate root. Raw affine tables still receive a no-read candidate-cap preflight. Full
+resource tracking passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\resource-tracking-runtime-paths.log`.
+
+Final A/B used executable SHA-256
+`4873857F2F2CBF82392FB1F7CF477973C564EE53CAC034E47DF410D6D72D4FCB`, explicit GPU 1, and the
+identical restored cache
+`E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\bringup-baselines\20261129-provenance-ab3-start`:
+
+| Metric | Disabled `20261129-122014` | Retained `20261129-123049` |
+|---|---:|---:|
+| Wall/result | 603 s timeout | 603 s timeout |
+| Speculative attribution records | 1,865 | 78 |
+| Speculative pipeline records | 1,744 | 0 |
+| Required attribution records / cumulative wait | 1,559 / 404,341 ms | 1,329 / 405,384 ms |
+| Speculation posted/started/completed | 183 / 176 / 175 | 144 / 144 / 144 |
+| Discarded/deferred/adopted | 21 / 0 / 145 | 20 / 0 / 122 |
+| Final shaders | VS131 PS533 CS2749 GS164 | VS116 PS464 CS2655 GS96 |
+| Flip/event parity | 1380/1380/1380/1380 | 1668/1668/1668/1668 |
+| Correctness/skip counters | all zero | all zero |
+
+Target-key cumulative `(jobs, queue_ms, wait_ms)` changed as follows:
+
+| Key | Disabled | Retained |
+|---|---:|---:|
+| `6b9b828b7839bce1` | 260, 1,636,269, 1,686,629 | 0, 0, 0 |
+| `f961da553770ac00` | 278, 2,138,651, 2,188,068 | 0, 0, 0 |
+| `7fac7b0bddae63f0` | 48, 523,758, 528,744 | 0, 0, 0 |
+| `3f97a6871acd6fda` | 92, 502,084, 512,115 | 1, 7, 80 |
+| `f372dca14e2f91f5` | 129, 473,386, 545,621 | 3, 22, 114 |
+
+The higher disabled shader count is not accepted as deeper work because 1,744 records were
+speculative pipelines. The retained run completed 288 more parity-correct flips and reduced those
+five keys from 5,274,148 queue ms to 29 ms. A separate retained 20-minute run,
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-115813`, continued deterministically to
+VS132/PS579/CS2558/GS190 before harness timeout, with zero correctness counters and no host fault.
+Loading did not exit. The remaining evidenced wall is guest work/presentation starvation after
+periods of correct deeper execution, not speculative pipeline queue saturation.
+
+After narrowing homogeneous format/stride enforcement to formatted writes and updating the GPU
+execution fixture for the runtime-decoded formatted-store path, final executable
+`E17ADE18DBA8FEEF1A85F08CEAB91DAC36042BEB659FAEB3C3F42CAC8D5462F6` completed the retained
+10-minute run `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-124837`: timeout classification at 603 s,
+VS121/PS499/CS2591/GS122, speculation 147 posted/started/completed, 20 discarded, zero deferred in
+this capture, 121 adopted, and exact 1410/1410/1410/1410 request/completion/flip/trigger parity.
+All correctness counters remained zero and no host exception/device loss occurred. The complete
+indirect-buffer GPU selector passes at
+`C:\Users\RISKYB~1\AppData\Local\Temp\opencode\indirect-buffer-provenance-fixed3.log`.
+
+## 20. Warm Restore Stabilization and First Absent Producer (2026-11-29)
+
+Parallel record restoration cut the 436.1 MB shader-store adoption from more than 14 minutes to
+48-65 seconds. A validated driver cache makes eager creation of stored pipelines unnecessary:
+compute pipelines were already lazy, and stored graphics pipelines are now also created on first
+use. Their keys remain in the map, so runtime creation does not append duplicate store records.
+This also avoids the serialized 1,032-pipeline warm-up that consumed the full run
+`20261129-155013`.
+
+Twelve simultaneous large `vkCreateShaderModule` calls were not deterministic on this driver.
+`20261129-162310` exited during restore near record 1,043, and another run remained in restore for
+the full harness window. Store record restoration is therefore capped at four workers while cold
+pipeline compilation keeps its existing worker count. The shader-store selector passes on explicit
+GPU 1 with four restore workers. The exact dependency timeout remains fatal rather than skipping
+work, but its default is now 240 seconds: `20261129-161947` proved that a required first-use compute
+pipeline can exceed the old 30-second budget. This remains below the guest's 300-second watchdog
+and does not advance an incomplete dispatch.
+
+`KYTY_PROGRESS_TIMELINE` now reads heartbeat `0x000000090e0e75d0` through a loader-validated image
+range rather than managed-memory backing. Disassembly confirms it is a native-clock timestamp; the
+guest watchdog deliberately faults at `0x0000000908bd3a40` after 300 unchanged one-second samples.
+Smoke run `20261129-161425` restored in 50,036 ms, reached 5,780 exact completions/triggers, and
+showed the heartbeat changing through ordinary compile bursts.
+
+Final binary SHA-256
+`D016340A9CBC42F85B39E63D03CACBCB96422AFD0C87915D4615D9829D4FB7EE` ran on GPU 1 in
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-162514`. Restore completed in 88,943 ms. The run reached
+1,549 requests before upstream guest work stopped. At the first 20-second snapshot the host GPU was
+idle with zero submissions, zero commands, zero compiles, no dependency timeout, no skip or
+correctness counter, and exact completed presentation state. The heartbeat stopped with the
+submission producer and the guest watchdog later fired around 496 seconds. This rules out a queued
+host GPU dependency or pipeline backlog as the first stopped subsystem. The remaining task is to
+identify why the guest render/update or service writer stops scheduling work; gameplay remains
+unreached.
+
+## 21. Idle-Transition Ring Instrumentation and Bounded Capture Attempt (2026-11-29)
+
+This section records the bounded plan executed after section 20: static mapping, a
+behavior-neutral 64-entry transition ring with loader thunks on the six heartbeat stores, a
+deterministic instrumentation test, and one capped game run. Nothing was committed or pushed.
+
+### Static mapping (no build, no run)
+
+- Heartbeat `0x000000090e0e75d0` holds `sceKernelReadTsc` (import stub `0x908f665c0` resolves to
+  `Libs::LibKernel::KernelReadTsc`). An independent displacement scan over the dumped image finds
+  ten direct stores:   the six known writers plus four watchdog self-stores at `0x90847c30d`,
+  `0x90847c324`, `0x90847c486`, `0x90847c49f` (`0x90847c4be` is its read). Those four run only in
+  the watchdog's reset branches (over-long sleep or flag), which is why they do not mask a stall.
+- Frame tick `0x901a1d7f0` stores at `0x901a1d802` (+0x12) and `0x901a1da08` (+0x218), each directly
+  behind `call ReadTsc`. Its callers are `0x901a1e599` in `0x901a1e520`, `0x906f65253` in
+  `0x906f64750` and `0x906f70b41` in `0x906f705e0`; all three share the shape
+  `call 0x901203ff0; call 0x901959330; <input>; call 0x901a1d7f0; call/jmp 0x9002eda50`.
+  `0x901a1e520` is called from main loop `0x90113c130` at `0x90113d221` and `0x90113d797` and
+  tail-jumped from `0x905309475` and `0x90530a9e7`. `0x906f64750` is registered as callback
+  `[0x90e6b6ff0]` by `0x908bd0fc0`, the function that also creates the flusher thread.
+- Service pump `0x9021d14a0(mode)` (60+ call sites): stores at `0x9021d15d1` (detailed path),
+  `0x9021d168e` (state != 1 / mode == 1 path), `0x9021d17e8` (poll loop
+  `0x9021d17a0`-`0x9021d1853`: `Usleep(n*1000)` via `0x908f670e0`, then re-test
+  `[[0x90e5565a8]+0x13aa8]`, backoff byte `0x90e555d68`) and `0x9021d197f` (stats path when
+  pending work != 0). It exits at `0x9021d189b` once that flag is zero.
+- Main loop `0x90113c130` is paced by frame pacer `0x90113e0e0` (TSC spin until `[0x90afad648]`
+  has elapsed since `[0x90afad640]`; `Usleep(2000)` fallback at `0x90113e2b2`) and by a
+  `lock cmpxchg` handshake on `0x90afaedf0` (states 0/1/2/4; polled with `Usleep(1000)` at
+  `0x90113d273`, `0x90113d646`, `0x90113d7b6`). Its peers live in `0x9041170xx`, `0x90472cd10`,
+  `0x905307xx`-`0x905309xx` and `0x906f66xxx`; every transition is a `lock cmpxchg`, so no HLE
+  object is involved. In the retained `162514` fault dump, thread 19's live chain is this main
+  loop (`0x90113c8f8`) into the pacer's `Usleep(2000)` (`0x90113e2b7`).
+- Flusher thread entry `0x908bd10e0` waits on `WaitEventFlag([0x90e6b4d20+i*0x30+0x18], 1, 0x21)`
+  at `0x908bd1ea1` (token bucket `lock xadd [+0x28]` with `SignalSema` back-pressure at
+  `0x908bd1eee`), on `WaitEventFlag([0x90e6b6530+j*0x40+0x10], 1, 0x21)` at `0x908bd1f2c` for
+  j < `[0x90e6b665c]`, and on `WaitSema` at `0x908bd2625`. It submits DCBs at `0x908bd1eb2` and
+  `0x908bd24d2` into driver flush `0x9000b44e0` and wakes workers 23-26 with
+  `SetEventFlag(go, 1)` at `0x908bd26c3`.
+- Import names resolved through the stubs and linker map: `0x908f665c0` ReadTsc,
+  `0x908f670e0` Usleep, `0x908f677b0` WaitEventFlag, `0x908f677d0` SetEventFlag,
+  `0x908f675f0` WaitSema, `0x908f67600` SignalSema, `0x908f67630`/`0x908f67650` MutexLock/Unlock.
+- Gate outcome: **none**. The tick is gated by guest-side TSC pacing and a cmpxchg handshake, the
+  pump by a guest work flag plus `Usleep`, and the flusher by event flags. No single common gate
+  exists, so the plan continued to instrumentation.
+
+### Instrumentation design
+
+`D:\Projects\KytyPS5-GTAV\src\loader\guestTransitionRing.{h,cpp}` (new) holds a fixed 64-entry
+lock-free ring (`TransitionRingEntry`: sequence, host ns, previous, value, caller, work,
+submission, kind, site, thread, queue) and the one-shot `TransitionIdleTracker`. Producers do one
+relaxed `fetch_add` plus plain stores; formatting happens only in the snapshot.
+
+- `KYTY_GTA6_TRANSITION_RING` (default off). At load time, in the writable window next to
+  `WidenGta6WatchdogTolerance`, `InstallGta6HeartbeatThunks` verifies each site is exactly
+  `48 89 05 disp32` to the heartbeat, allocates one RWX runtime page at `0x910000000` (within
+  rel32 of every site), and replaces each 7-byte store with `call rel32; nop; nop`.
+  The thunk pushes all GPRs and flags, saves xmm0-15 in its own frame, calls the SysV recorder
+  with (site, previous heartbeat, new value, rbp), restores everything, then performs the
+  original `mov [heartbeat], rax` and returns. `GuestGpu::Enqueue` appends DCB/ACB provenance
+  (api, queue, submission, guest thread, caller, packet, first command dword).
+- The GPU stall watchdog advances the tracker every 2 s: idle = heartbeat unchanged and every
+  GPU/host counter flat and `GuestGpu::HasQueuedWork()` false, armed only after work exists and
+  the heartbeat has changed once. The first sustained idle (6 s, or the early-stop threshold)
+  emits one bounded snapshot: ring, last writer/DCB/ACB record, and three context samples of the
+  last writer's thread, the last DCB and ACB producer threads and the flusher thread (entry
+  `0x908bd10e0`), each with `ret_emu+`/`ret_guest+` stack words, wait object and a
+  parked-host / spinning-guest verdict, followed by the existing guest-sync tables.
+- `KYTY_GTA6_EARLY_STOP_IDLE_S` (default 0). When the idle hold reaches it, the snapshot is
+  emitted and `WindowRequestExit(0x6A06)` posts `SDL_EVENT_QUIT`, so the emulator leaves through
+  the normal window-close path (`WindowRun` returns, `PipelineCache::Save()`, `quick_exit(0x6A06)`).
+  `Emulator::Execute` now exits with `WindowExitStatus()` instead of a literal 0.
+- `KYTY_GTA6_PAUSE_SNAPSHOT_S` (default 0), added after the run below: one snapshot once the
+  heartbeat alone has been still that long while the host GPU is busy. Idle events outrank it.
+- `PthreadDiagInfo` gained pointer-only `waiting_sema`/`waiting_equeue` fields, set and cleared
+  around `KernelWaitSema`/`KernelWaitEqueue` without any formatting.
+
+### Deterministic instrumentation test
+
+`D:\Projects\KytyPS5-GTAV\tests\GuestTransitionRingTests.cpp` (CTest `gta6_transition_ring`) builds
+the production thunks, installs them over a fake writer in a guest-range page and drives it with
+Xbyak-generated code holding distinct patterns in every GPR and xmm0-15 and a ZF|CF|PF flag
+pattern. It proves for all six sites: registers, flags and xmm preserved; the heartbeat equals
+the stored value; exactly one ring record with site, thread, caller `[rbp+8]`, previous and new
+value; normal return. It also proves the ring keeps exactly its newest 64 records in order, and
+that the tracker emits Snapshot, EarlyStop and Pause exactly once, resets on a heartbeat change,
+a busy tick or an unreadable heartbeat, and never follows an idle snapshot with a pause.
+Result: passed. Log: `C:\Users\RISKYB~1\AppData\Local\Temp\opencode\gta6\transition-ring-tests.log`.
+
+### Game run
+
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-174558`, executable SHA-256
+`CF1C9A71455ADB1DB618802BB3B60E5C64122B9DA17FC595CFBBF44CA85DB9EF`, GPU 1 through
+`D:\Projects\KytyPS5-GTAV\contrib\gta6\Test-GTA6.ps1 -TimeoutMin 5 -ExtraArgs @('--gpu','1')`, with
+`KYTY_ASYNC_MODULE=1`, `KYTY_PREFETCH=1`, `KYTY_ASYNC_WORKERS=8`, `KYTY_GPU_WATCHDOG=1`,
+`KYTY_PROGRESS_TIMELINE=1`, `KYTY_GTA6_TRANSITION_RING=1`, `KYTY_GTA6_EARLY_STOP_IDLE_S=20`.
+Warm store: the live `PPSA38500.shaders` (the intact `162514` store) was snapshotted to
+`E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\bringup-baselines\20261129-pre-transition-ring` and its
+BuildStamp (offset 12, the exe's `last_write_time` count) was set to the new executable's mtime.
+The log confirms `compiling shaders and pipelines from _PipelineCache\PPSA38500.shaders (436.3 MB)`
+and all six sites instrumented (`_kyty.txt`: `heartbeat site 1..6 -> thunk 0x9100000000..`).
+
+Result: harness timeout at 302 s wall, exit `timeout`. **The idle transition was not reached.**
+The heartbeat changed throughout (every timeline sample `unchanged=0ms` except the last), all
+correctness counters stayed zero, and the game passed the `162514` stop point: flip requests
+1549 became 3614. Three transient `LOADING STALL: presenting without compiling for 20 seconds`
+dumps (requests 1761, 2647, 3252) each resumed by themselves. At the cap the state was a
+compile-bound pause, not an idle host: `heartbeat ... unchanged=26009ms iters+21667 progress+779
+pm4+66 compiles+230 queues: submissions=18 commands=1 flip_preps=0 q0=2 q1=2 q9=3B q17=2B
+q25=2B q33=3B q41=2B q49=2B`, `requests=3614 ... last_flip_age=28037ms`, and `_kyty.txt` ends in
+`Equeue wait timedout: GPU Flip Event` beside direct-memory mappings. The idle snapshot and the
+early stop therefore never fired, and no snapshot exists for this run. The existing stall dumps
+show 136-138 of 141-144 threads parked in host waits during the three transient pauses.
+
+Consequence: the `162514` absent-producer transition did not reproduce in this run, so it is not
+deterministic across warm runs, and the Step-4 binary question (last writer and whether its
+thread or thread 19 sits in an HLE wait/lock or on a guest-data branch) is **unanswered**.
+Branch 5A/5B was not taken, no focused reproducer exists, and no fix is justified. The second
+game run is not authorized. Total game time consumed: 5.05 minutes (one run).
+
+Final executable (pause trigger added, not run in-game) SHA-256
+`D91F54DAC737172F3D6C44485B860096AB5FF3E1E3C88F84FBB554A9A3DA0962`; `git diff --check` passes. The
+live store stamp now matches this executable, so the next run starts warm.
+
+### Status of the section 10 issues
+
+The repository documents carry no literal `GTA6-nnn` identifiers; the seventeen issues are the
+section 10 matrix rows. None of their statuses changes: no primitive, shader, resource or sync
+code was modified, and no run reached gameplay. Only two rows gain evidence: "Cross-queue
+counter stall" now has the `174558` compile-bound pause with blocked compute queues as a
+distinct, self-resolving state that must not be confused with the idle transition, and the
+watchdog row gains the four self-store sites.
+
+### Next decisive action
+
+One bounded run (5-minute cap, same executable and warm store) with `KYTY_GTA6_TRANSITION_RING=1`,
+`KYTY_GTA6_EARLY_STOP_IDLE_S=20` and `KYTY_GTA6_PAUSE_SNAPSHOT_S=20`. Whichever trigger fires
+first yields the ring and the parked positions of the last writer's thread and the flusher
+thread; a `trigger=pause` snapshot during the ~274 s compile storm is itself the answer to
+whether the guest waits on an HLE object or on guest data.

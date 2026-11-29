@@ -133,7 +133,56 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	uint64_t                                     shader_hash = 0;
 };
+
+struct ShaderAttribution {
+	std::atomic<uint32_t> state {0}; // queued, running, completed
+	std::atomic<uint32_t> worker {UINT32_MAX};
+	std::atomic<uint64_t> queue_ns {0};
+	std::atomic<uint64_t> translate_ns {0};
+	std::atomic<uint64_t> ir_pass_ns {0};
+	std::atomic<uint64_t> emit_ns {0};
+	std::atomic<uint64_t> module_ns {0};
+	std::atomic<uint64_t> pipeline_ns {0};
+	std::atomic<uint64_t> spirv_words {0};
+	std::atomic<uint64_t> wait_ns {0};
+	std::atomic<bool> logged {false};
+	uint64_t program_key = 0;
+	uint64_t module_key = 0;
+	uint64_t specialization = 0;
+	uint64_t resource_plan = 0;
+	ShaderType stage = ShaderType::Unknown;
+	uint32_t jump_tables = 0;
+	uint32_t jump_targets = 0;
+	uint32_t guarded_loads = 0;
+	uint32_t selection_merges = 0;
+	uint32_t phi_nodes = 0;
+	bool callable = false;
+	bool speculative = false;
+	bool stored = false;
+	bool adopted = false;
+	bool wave64_single = false;
+	std::string fallback;
+};
+
+struct ShaderSpeculationStats {
+	uint64_t posted = 0;
+	uint64_t started = 0;
+	uint64_t completed = 0;
+	uint64_t discarded = 0;
+	uint64_t deferred = 0;
+	uint64_t adopted = 0;
+};
+
+[[nodiscard]] ShaderSpeculationStats GetShaderSpeculationStats();
+void ResetShaderSpeculationStats();
+[[nodiscard]] bool CanAdoptSpeculativeShader(
+	bool failed, bool needs_runtime, bool unstable,
+	const ShaderRecompiler::IR::ResourceSpecialization& compiled,
+	const ShaderRecompiler::IR::ResourceSpecialization& current);
+
+void ShaderAttributionNotePipeline(uint64_t elapsed_ns);
 
 // A draw's depth target and its first color_count color targets.
 struct DrawTargets {
@@ -194,6 +243,7 @@ public:
 	struct JobTag {
 		JobKind  kind = JobKind::Module;
 		uint64_t key  = 0;
+		std::shared_ptr<ShaderAttribution> attribution;
 	};
 	struct Snapshot {
 		uint64_t posted       = 0;
@@ -371,6 +421,7 @@ private:
 		// the executing draw, so its materialized descriptors must never be bound as-is:
 		// the executing ring discards it and derives its own exact job instead.
 		std::atomic<bool> speculative   = false;
+		std::atomic<bool> unstable      = false;
 		// A compute dispatch (prefetch scan or executing ring) is waiting for this module.
 		// The worker chains its driver pipeline creation as soon as the module exists, so the
 		// pipeline compile overlaps the ring's retry instead of following it serially.
@@ -379,6 +430,7 @@ private:
 		std::atomic<uint32_t> state     = 0;
 		// AsyncCompiler job id, so a retry can boost this exact job to the queue front.
 		std::atomic<uint64_t> job_id    = 0;
+		std::shared_ptr<ShaderAttribution> attribution;
 		Program           program;
 	};
 
@@ -449,6 +501,8 @@ private:
 	bool m_prefetching = false;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Store frames decode and validate in parallel during WarmUp; only owner-map adoption is locked.
+	std::mutex m_warmup_mutex;
 	// Declared last so its jobs (which reference the maps above) finish before they die.
 	AsyncCompiler m_async_compiler;
 

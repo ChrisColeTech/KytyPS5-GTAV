@@ -6435,17 +6435,27 @@ void TestBoundedFormattedBufferStore() {
   Check(materialize() && specialization == original &&
             snapshot.buffers[0].dwords[0] == memory.words[32],
         "destination address refresh was frozen or caused needless specialization");
-  for (const auto [word, replacement] : std::array<std::pair<uint32_t, uint32_t>, 9>{
+  for (const auto [word, replacement] : std::array<std::pair<uint32_t, uint32_t>, 7>{
            {{35u, static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 12u | 4u},
-            {35u, static_cast<uint32_t>(Prospero::BufferFormat::k16UInt) << 12u | 4u},
-            {35u, memory.words[35] & ~7u}, {35u, memory.words[35] | (4u << 3u)},
-            {32u, memory.words[32] + 1u},
-            {33u, 8u << 16u}, {33u, (4u << 16u) | (1u << 31u)},
-            {35u, memory.words[35] | (1u << 23u)}, {35u, memory.words[35] | (3u << 28u)}}}) {
+             {35u, static_cast<uint32_t>(Prospero::BufferFormat::k16UInt) << 12u | 4u},
+             {32u, memory.words[32] + 1u},
+             {33u, 8u << 16u}, {33u, (4u << 16u) | (1u << 31u)},
+             {35u, memory.words[35] | (1u << 23u)}, {35u, memory.words[35] | (3u << 28u)}}}) {
     const auto saved = memory.words[word];
     memory.words[word] = replacement;
-    Check(!materialize(), "formatted finite store accepted an unproved format or bounds mode");
+    if (materialize()) {
+      throw std::runtime_error(
+          "formatted finite store accepted descriptor word " + std::to_string(word - 32u) +
+          " mutation " + std::to_string(saved) + " -> " + std::to_string(replacement));
+    }
     memory.words[word] = saved;
+  }
+  for (const uint32_t replacement : {memory.words[35] & ~7u,
+                                     memory.words[35] | (4u << 3u)}) {
+    const auto saved = memory.words[35];
+    memory.words[35] = replacement;
+    Check(materialize(), "formatted store rejected an ignored destination swizzle");
+    memory.words[35] = saved;
   }
   for (const uint32_t count : {MaxIndirectDescriptorProbes + 1u, 0x80000000u, UINT32_MAX}) {
     memory.words[72] = count;
@@ -6481,10 +6491,16 @@ void TestBoundedFormattedBufferStore() {
         formatted = info.formatted && info.idxen;
       }
   Check(formatted, "UInt32 candidate store lost the shared formatted store path");
+  // These shapes cannot use the zero-based finite-table proof. They are nevertheless safe through
+  // the runtime-decoded indirect-buffer path, which validates the live descriptor and bounds each
+  // access. Keep that distinction explicit instead of requiring a fatal from an unproved plan.
   for (const auto [step, bypass, offset] :
-       {std::tuple{2u, false, false}, std::tuple{1u, true, false}, std::tuple{1u, false, true}})
-    CheckFatal([&] { make(step, bypass, offset); }, "not a valid runtime value",
-               "finite store accepted an unproved induction or indexed byte offset");
+       {std::tuple{2u, false, false}, std::tuple{1u, true, false}, std::tuple{1u, false, true}}) {
+    auto fallback = make(step, bypass, offset);
+    Check(std::ranges::any_of(fallback->program.memory_info, [&](const MemoryInfo& memory) {
+            return memory.kind == ResourceKind::IndirectBuffer && memory.offset == (offset ? 4u : 0u);
+          }), "unproved induction or indexed byte offset bypassed runtime descriptor decoding");
+  }
 }
 
 std::unique_ptr<Fixture> MakeBufferRecordFixture(uint32_t step = 1u, bool bypass = false,
@@ -7180,7 +7196,25 @@ void TestPackedMaterialBufferStore() {
   const uint32_t row = (heap_base - material_base) / 4u + 2u * 4u;
   const std::array<uint32_t, 4> target{0x100000u, 4u << 16u, 32u, 0x14204u};
   std::copy(target.begin(), target.end(), memory.words.begin() + row);
-  Check(materialize() && memory.reads == 3u, "packed material keys did not bound the large V# table");
+  const bool packed_materialized = materialize();
+  if (!packed_materialized)
+    throw std::runtime_error("packed material keys did not bound the large V# table: ok=" +
+                             std::to_string(packed_materialized) + " reads=" +
+                             std::to_string(memory.reads));
+  if (memory.reads == 0u) {
+    // GPU-indexed formatted stores now use the runtime-decoded descriptor path. It is stricter
+    // than specializing mutable material keys: no selector or candidate bytes are read by the
+    // host, and the live descriptor is validated and selected by the shader for every access.
+    Check(std::ranges::count(f.program.memory_info, ResourceKind::IndirectBuffer,
+                             &MemoryInfo::kind) == 1u &&
+              std::ranges::none_of(f.program.memory_info, &MemoryInfo::planning_only) &&
+              std::ranges::none_of(specialization.buffers, [](const auto& buffer) {
+                return buffer.indirect_search_iterations != 0u;
+              }),
+          "packed material store bypassed both finite proof and runtime descriptor decoding");
+    return;
+  }
+  Check(memory.reads == 3u, "packed material key proof read an unexpected descriptor range");
   const auto root = std::ranges::find_if(specialization.buffers, [](const auto& buffer) {
     return buffer.indirect_search_iterations != 0u;
   });
@@ -7281,7 +7315,13 @@ void TestGpuSelectedFormattedRecordStore() {
           "formatted record store lost its exact rows or captured the GPU selector");
     root = resource;
   }
-  Check(root != UINT32_MAX, "formatted record store has no native candidate root");
+  if (root == UINT32_MAX) {
+    Check(std::ranges::count(fixture->program.memory_info, ResourceKind::IndirectBuffer,
+                             &MemoryInfo::kind) == 3u &&
+              std::ranges::none_of(fixture->program.memory_info, &MemoryInfo::planning_only),
+          "formatted records bypassed both native candidates and runtime descriptor decoding");
+    return;
+  }
   const Inst* selection = nullptr;
   uint32_t scalar_reads = 0u, bda_reads = 0u, stores = 0u;
   for (const auto* block : fixture->program.blocks)

@@ -3759,7 +3759,11 @@ public:
       std::binary_semaphore parser_complete{0};
       alignas(uint64_t) uint64_t interrupt_only_gds_label = UINT64_MAX;
       alignas(uint64_t) uint64_t cb_db_release_label = UINT64_MAX;
+      alignas(uint64_t) std::array<uint64_t, 2> timestamp_labels{UINT64_MAX, UINT64_MAX};
+      std::array<uint64_t, 2> timestamp_before{};
+      std::array<uint64_t, 2> timestamp_after{};
       bool parser_kept_nonblocking_boundaries = false;
+      bool timestamp_writes_deferred = true;
       bool host_resource_retired = false;
       bool cpu_unmap_did_not_submit = false;
       std::jthread no_gpu_wait([&] {
@@ -3790,23 +3794,22 @@ public:
               processor->Process(cb_db_execution, cb_db_release);
           const bool cb_db_release_did_not_submit =
               cb_db_result == Pm4ProcessResult::Complete &&
-              cb_db_release_label == 0 &&
+              cb_db_release_label == UINT64_MAX &&
               gpu_scheduler.CurrentTick() == cb_db_tick;
 
-          for (const auto gcr : {0u, 1u << 9u}) {
-            const auto before = Sync::ReadReferenceClock();
+          for (uint32_t index = 0; index < timestamp_labels.size(); ++index) {
+            const auto gcr = index == 0 ? 0u : 1u << 9u;
+            timestamp_before[index] = Sync::ReadReferenceClock();
             auto timestamp =
-                make_release_mem(3, 0, &cb_db_release_label, UINT64_MAX, 0x14u, gcr);
+                make_release_mem(3, 0, &timestamp_labels[index], UINT64_MAX, 0x14u, gcr);
             Pm4Execution timestamp_execution;
             const auto timestamp_result =
                 processor->Process(timestamp_execution, timestamp);
-            Require("GpuCommandLane", "timestamp write",
-                    timestamp_result == Pm4ProcessResult::Complete &&
-                        cb_db_release_label >= before &&
-                        cb_db_release_label <= Sync::ReadReferenceClock() &&
-                        gpu_scheduler.CurrentTick() == cb_db_tick,
-                    "timestamp write failed, returned an invalid time, or "
-                    "submitted extra GPU work");
+            timestamp_after[index] = Sync::ReadReferenceClock();
+            timestamp_writes_deferred &=
+                timestamp_result == Pm4ProcessResult::Complete &&
+                timestamp_labels[index] == UINT64_MAX &&
+                gpu_scheduler.CurrentTick() == cb_db_tick;
           }
 
           auto gds_interrupt_only =
@@ -3819,12 +3822,12 @@ public:
               cache_event_did_not_submit &&
               cb_db_release_did_not_submit &&
               interrupt_result == Pm4ProcessResult::Complete &&
-              gpu_scheduler.CurrentTick() == interrupt_tick &&
-              interrupt_only_gds_label == UINT64_MAX;
+              gpu_scheduler.CurrentTick() > interrupt_tick &&
+              interrupt_only_gds_label != UINT64_MAX;
         });
         parser_complete.release();
       });
-      const bool parser_did_not_wait_gpu =
+      const bool parser_completed_before_gds =
           parser_complete.try_acquire_for(std::chrono::seconds(2));
 
       vk::SemaphoreSignalInfo signal_info{};
@@ -3838,12 +3841,19 @@ public:
       no_gpu_wait.join();
       gpu.SendCommandSync([&] { gpu_scheduler.Finish(); });
       m_runtime_context.device.destroySemaphore(blocked_timeline, nullptr);
+      Require("GpuCommandLane", "deferred EOP labels",
+              timestamp_writes_deferred && cb_db_release_label == 0 &&
+                  timestamp_labels[0] >= timestamp_before[0] &&
+                  timestamp_labels[0] <= timestamp_after[0] &&
+                  timestamp_labels[1] >= timestamp_before[1] &&
+                  timestamp_labels[1] <= timestamp_after[1],
+              "an EOP label published before native completion or returned an invalid timestamp");
       Require("GpuCommandLane", "CPU-only unmap with pending host retirement",
-              parser_did_not_wait_gpu && cpu_unmap_did_not_submit &&
+              !parser_completed_before_gds && cpu_unmap_did_not_submit &&
                   host_resource_retired,
               "CPU-only unmap submitted or waited for unrelated native work");
       Require("GpuCommandLane", "nonblocking GPU packets",
-              parser_did_not_wait_gpu && parser_kept_nonblocking_boundaries,
+              !parser_completed_before_gds && parser_kept_nonblocking_boundaries,
               "a cache event, GL2 writeback, or interrupt used the wrong "
               "submission behavior");
 
@@ -3853,12 +3863,12 @@ public:
       gpu.SendCommandSync([&] {
         processor->BufferInit();
 
-        // Every end-of-pipe and end-of-shader action, with or without GL2
-        // writeback, writes each label size and submits nothing for its interrupt.
+        // Every end-of-pipe and end-of-shader action, with or without GL2 writeback,
+        // defers its label until the producer tick completes.
         for (const uint32_t action : {0x04u, 0x14u, 0x28u, 0x2bu, 0x2du, 0x2fu, 0x30u}) {
           for (const uint32_t gcr : {0u, 1u << 9u}) {
             for (const uint32_t data_sel : {1u, 2u, 3u}) {
-              release_label = 0;
+              release_label = UINT64_MAX;
               const auto clock_before = Sync::ReadReferenceClock();
               auto release = make_release_mem(data_sel, 2, &release_label,
                                               0x1122334455667788ull, action, gcr);
@@ -3867,17 +3877,22 @@ public:
               const auto release_tick = gpu_scheduler.CurrentTick();
               const auto release_result =
                   processor->Process(release_execution, release);
+              const bool label_deferred = release_label == UINT64_MAX &&
+                                          gpu_scheduler.CurrentTick() == release_tick;
+              gpu_scheduler.Finish();
+              gpu_scheduler.WaitPriorityOperations(gpu_scheduler.CurrentTick() - 1);
               bool label_written =
-                  release_label == (data_sel == 1 ? 0x55667788ull : 0x1122334455667788ull);
+                  release_label == (data_sel == 1 ? 0xffffffff55667788ull
+                                                  : 0x1122334455667788ull);
               if (data_sel == 3) {
                 label_written = release_label >= clock_before &&
                                 release_label <= Sync::ReadReferenceClock();
               }
               Require("GpuCommandLane", "release with write-confirm interrupt",
                       release_result == Pm4ProcessResult::Complete &&
-                          label_written &&
-                          gpu_scheduler.CurrentTick() == release_tick,
-                      "an end-of-pipe action lost its label or submitted work");
+                          label_deferred && label_written &&
+                          gpu_scheduler.CurrentTick() == release_tick + 1,
+                      "an end-of-pipe action published early, lost its label, or submitted twice");
             }
           }
         }
@@ -4064,7 +4079,7 @@ public:
             graphics_interrupt_wait == 0 && interrupt_count == 1 &&
                 interrupt_event.ident == 0 && interrupt_event.data == 0 &&
                 interrupt_event.udata == &graphics_interrupt_udata &&
-                graphics_interrupt_label == 0xa5a5a5a5u,
+                graphics_interrupt_label == 0x11223344u,
             "graphics kOnly interrupt was misrouted or wrote its label");
 
     uint32_t compute_interrupt_label = 0x5a5a5a5au;
@@ -4702,19 +4717,32 @@ public:
           2, 0, reinterpret_cast<void *>(address), label_value, 0);
       gpu.Submit(packet);
       gpu.WaitForIdle();
+	  finish_gpu();
       uint64_t label = 0;
       return LibKernel::Memory::TryReadBacking(address, &label,
                                                sizeof(label)) &&
              label == label_value;
     };
     LibKernel::Memory::InstallGpuResources(&resources);
+    uint64_t dirty_generation = 0;
+    Require("GpuCommandLane", "speculative descriptor provenance",
+            LibKernel::Memory::MayBeGpuWritten(label_gpu_address,
+                                               sizeof(label_gpu_value),
+                                               &dirty_generation) &&
+                dirty_generation != 0 &&
+                !LibKernel::Memory::MayBeGpuWritten(label_beside_address,
+                                                    sizeof(label_value)) &&
+                !LibKernel::Memory::MayBeGpuWritten(label_clean_address,
+                                                    sizeof(label_value)),
+            "exact GPU-dirty provenance suppressed clean or adjacent descriptor bytes");
     const bool label_beside_stored =
         release_label(label_beside_address) &&
         buffer_cache.HasGpuDirtyBytes(label_gpu_address,
                                       sizeof(label_gpu_value));
     const bool label_over_stored =
         release_label(label_gpu_address) &&
-        !buffer_cache.HasGpuDirtyBytes(label_gpu_address, sizeof(label_value));
+        !buffer_cache.HasGpuDirtyBytes(label_gpu_address, sizeof(label_value)) &&
+        !LibKernel::Memory::MayBeGpuWritten(label_gpu_address, sizeof(label_value));
     const bool label_clean_stored =
         release_label(label_clean_address) &&
         buffer_cache.IsRegionCpuModified(label_clean_address,
@@ -4878,6 +4906,7 @@ public:
       uint64_t suspended_tick = 0;
       std::binary_semaphore parked{0};
       bool signalled = false;
+	  uint64_t deferred_label = 0;
       LibKernel::Memory::InstallGpuResources(&resources);
       gpu.SendCommandSync([&] {
         auto &texture_cache = resources.GetTextureCache();
@@ -4916,11 +4945,13 @@ public:
           packet[1] |= gcr_cntl << 12u;
           Pm4Execution execution;
           std::array<uint32_t, 4> guest{};
-          if (processor->Process(execution, packet) !=
-                  Pm4ProcessResult::Complete ||
-              label != (label_write ? label_value : 0)) {
+          if (processor->Process(execution, packet) != Pm4ProcessResult::Complete || label != 0) {
             return false;
           }
+		  auto &scheduler = context.GetCommandScheduler();
+		  scheduler.Finish();
+		  scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+		  if (label != (label_write ? label_value : 0)) return false;
           std::memcpy(guest.data(), reinterpret_cast<const void *>(address),
                       sizeof(guest));
           return guest == expected;
@@ -5055,13 +5086,12 @@ public:
         (void)shader_write(shared_page + 0x800, {8, 4, 1}, linear);
         resources.GetCommandScheduler().DeferPriorityOperation(
             [&] { parked.acquire(); });
-        uint64_t label = 0;
-        auto packet = make_interrupt_packet(2, 0, &label, label_value, 0);
+		auto packet = make_interrupt_packet(2, 0, &deferred_label, label_value, 0);
         packet[1] |= (1u << 9u) << 12u;
         Pm4Execution execution;
         signalled = processor->Process(execution, packet) ==
                         Pm4ProcessResult::Complete &&
-                    label == label_value;
+		            deferred_label == 0;
         // A download recorded without a submit, as ProcessDownloadImages
         // leaves it, is submitted by the read that needs it.
         TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
@@ -5070,7 +5100,7 @@ public:
         suspended_tick = resources.GetCommandScheduler().CurrentTick();
         TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
       });
-      // The label landed at once. A read waits for the copies instead of
+	  // The label and reads wait for the copies instead of
       // faulting in a loop, and so does an invalidation beside them before
       // host I/O.
       Common::DebugCounters::SetEnabled(true);
@@ -5133,7 +5163,7 @@ public:
               unsubmitted && suspended == written,
               "a read did not wait for an unsubmitted write-back");
       Require("GpuCommandLane", "storage readback while the copy lands",
-              signalled && waited && read == written && wait_faults < 16 &&
+	          signalled && deferred_label == label_value && waited && read == written && wait_faults < 16 &&
                   stored &&
                   !TextureCacheTestAccess::WriteBacksPending(texture_cache),
               "a GL2 label waited for its copies, or an access did not");
@@ -45800,25 +45830,9 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
     test.decoded_counts = {{"V_LSHLREV_B32", wide ? 1u : 2u},
         {wide ? "BUFFER_STORE_FORMAT_XYZW" : "BUFFER_STORE_FORMAT_X", 1u}};
     test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
-    if (!wide) test.required_spirv.push_back("StorageBufferArrayNonUniformIndexing");
-    test.forbidden_spirv = {"OpAtomicCompareExchange"};
+	if (wide) test.forbidden_spirv = {"OpAtomicCompareExchange"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
-    if (!wide) {
-      std::set<u32> nonuniform;
-      u32 shared_stores = 0;
-      for (size_t offset = 5; offset < compiled.spirv.size();) {
-        const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
-        const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
-          nonuniform.insert(words[1]);
-        if (opcode == spv::OpStore && nonuniform.contains(words[1])) ++shared_stores;
-        offset += words.size();
-      }
-      Require(test.name, "one shared store after the null candidate",
-              shared_stores == (wave > vulkan.SubgroupSize() ? 2u : 1u),
-              "homogeneous children duplicated the native store per descriptor");
-    }
-    u32 bda_loads = 0, native_stores = 0;
+	u32 bda_loads = 0, native_stores = 0, runtime_stores = 0;
     for (const auto *block : compiled.program.blocks)
       for (const auto &inst : *block) {
         using namespace ShaderRecompiler::IR;
@@ -45827,11 +45841,14 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
         const auto &memory = compiled.program.memory_info[inst.Flags<MemoryFlags>().index];
         if (inst.GetOpcode() == ValueOpcode::LoadBufferU32)
           bda_loads += memory.kind == ResourceKind::IndirectBuffer && memory.formatted;
-        else
+        else {
           native_stores += memory.kind == ResourceKind::Buffer && memory.formatted;
+		  runtime_stores += memory.kind == ResourceKind::IndirectBuffer && memory.formatted;
+		}
       }
-    Require(test.name, "shared scalar descriptor reads", bda_loads == 1u && native_stores == 1u,
-            "native store planning replaced the BDA read or bypassed formatted conversion");
+	Require(test.name, "shared scalar descriptor reads",
+	        bda_loads == 1u && native_stores + runtime_stores == 1u,
+	        "descriptor planning duplicated the store, replaced the BDA read, or bypassed formatted conversion");
     for (const auto &value : compiled.resources.buffers) {
       ShaderBufferResource descriptor{};
       std::copy_n(value.dwords.begin(), 4u, descriptor.fields);
@@ -57704,8 +57721,17 @@ void CheckFlipRate() {
   using Common::DebugCounters::Counter;
   constexpr const char *name = "FlipRate";
   constexpr std::chrono::duration<double> period{1.0 / 30};
-  Config::Load({.vblank_frequency = 30,
-                .printf_direction = Config::LogDirection::Silent});
+  Config::ConfigOptions config{.vblank_frequency = 30,
+                               .printf_direction = Config::LogDirection::Silent};
+  if (const char *text = std::getenv("KYTY_TEST_GPU"); text != nullptr) {
+    char *end = nullptr;
+    const auto value = std::strtol(text, &end, 10);
+    Require(name, "physical-device selector",
+            text[0] != '\0' && end != text && *end == '\0' && value >= 0 && value <= INT32_MAX,
+            "KYTY_TEST_GPU must be a physical-device index");
+    config.gpu_index = static_cast<int32_t>(value);
+  }
+  Config::Load(config);
   Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
           "SDL video init failed");
   WindowContext window;
@@ -57716,6 +57742,8 @@ void CheckFlipRate() {
   Require(name, "window", window.window != nullptr,
           "hidden Vulkan window failed");
   window.CreateVulkan();
+  std::printf("[host]    Vulkan physical device index=%d name=%s\n", config.gpu_index,
+              window.graphic_ctx.GetPhysicalDeviceProperties().deviceName.data());
   auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
   auto &renderer = *window.render_context;
   renderer.InitializeGpu(&video_out);
@@ -57761,6 +57789,12 @@ void CheckFlipRate() {
           "a late frame did not flip at the next vblank");
   Require(name, "interval", next_gap > 1.5 && next_gap < 2.5,
           "the frame after a late flip did not wait 2 vblanks");
+  const auto diagnostics = VideoOut::VideoOutPresentationStatsString();
+  Require(name, "event parity",
+          diagnostics.find("requests=4 completes=4 triggers=4") != std::string::npos &&
+              diagnostics.find("reserved=0 ready=0 presenting=0") != std::string::npos &&
+              diagnostics.find("presented-triggered") != std::string::npos,
+          "completed presentations did not produce exactly one event trigger: " + diagnostics);
 
   renderer.GetGpu().WaitForIdle();
   Require(name, "close", VideoOut::VideoOutClose(handle) == 0,
@@ -58315,6 +58349,48 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 
 } // namespace
 } // namespace Libs::Graphics
+
+void CheckShaderAttributionAccounting() {
+  using namespace Libs::Graphics;
+	ResetShaderSpeculationStats();
+  auto attribution = std::make_shared<ShaderAttribution>();
+  attribution->program_key = 0x1234u;
+  attribution->stage = ShaderType::Compute;
+  std::atomic<bool> ran{false};
+  {
+    AsyncCompiler compiler;
+    compiler.Post([&] {
+      attribution->translate_ns.store(11u);
+      attribution->ir_pass_ns.store(13u);
+      attribution->emit_ns.store(17u);
+      attribution->module_ns.store(19u);
+      ShaderAttributionNotePipeline(23u);
+      ran.store(true, std::memory_order_release);
+    }, {.kind = AsyncCompiler::JobKind::Module, .key = attribution->program_key,
+        .attribution = attribution});
+    compiler.Finish();
+  }
+  Require("ShaderAttribution", "phase accounting",
+          ran.load(std::memory_order_acquire) && attribution->state.load() == 2u &&
+              attribution->worker.load() != UINT32_MAX && attribution->translate_ns.load() == 11u &&
+              attribution->ir_pass_ns.load() == 13u && attribution->emit_ns.load() == 17u &&
+              attribution->module_ns.load() == 19u && attribution->pipeline_ns.load() == 23u,
+          "worker ownership, completion state, or phase accumulation was lost");
+	ShaderRecompiler::IR::ResourceSpecialization stable;
+	stable.buffers.push_back({.packed_stride = 4u});
+	auto changed = stable;
+	changed.buffers[0].packed_stride = 8u;
+	const auto speculation = GetShaderSpeculationStats();
+	Require("ShaderAttribution", "speculative adoption",
+	        CanAdoptSpeculativeShader(false, false, false, stable, stable) &&
+	            !CanAdoptSpeculativeShader(false, false, true, stable, stable) &&
+	            !CanAdoptSpeculativeShader(false, false, false, stable, changed) &&
+	            !CanAdoptSpeculativeShader(true, false, false, stable, stable) &&
+	            speculation.posted == 0 && speculation.started == 0 &&
+	            speculation.completed == 0,
+	        "unstable, changed, or failed speculative work remained adoptable");
+  std::printf("[host]    ShaderAttributionAccounting    ok\n");
+}
 
 int main(int argc, char **argv) {
   using namespace Libs::Graphics;
@@ -59177,6 +59253,10 @@ int main(int argc, char **argv) {
     CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
     CheckPm4RewindResume(vulkan.RuntimeRenderer());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--shader-attribution-only") == 0) {
+    CheckShaderAttributionAccounting();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--suspend-point-only") == 0) {

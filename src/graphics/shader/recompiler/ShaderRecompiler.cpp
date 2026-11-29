@@ -15,6 +15,8 @@
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
+
+#include <spirv/unified1/spirv.hpp>
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
@@ -620,6 +622,32 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
+	result.diagnostics.callable = decoded.has_swap_pc;
+	for (const auto& block: native_cfg.blocks) {
+		if (block.terminator.kind != CFG::TerminatorKind::IndirectBranch) continue;
+		result.diagnostics.jump_tables++;
+		result.diagnostics.jump_targets +=
+		    static_cast<uint32_t>(block.terminator.indirect_targets.size());
+	}
+	if (result.diagnostics.jump_tables != 0 && native_cfg.irreducible) {
+		result.diagnostics.jump_fallback = native_cfg.unsupported_reason;
+	}
+	for (const auto* block: ir.blocks) {
+		for (const auto& inst: *block) {
+			switch (inst.GetOpcode()) {
+				case IR::ValueOpcode::ReadConstBuffer:
+				case IR::ValueOpcode::LoadBufferU8:
+				case IR::ValueOpcode::LoadBufferU16:
+				case IR::ValueOpcode::LoadBufferU32:
+				case IR::ValueOpcode::LoadBufferU32x2:
+				case IR::ValueOpcode::LoadBufferU32x3:
+				case IR::ValueOpcode::LoadBufferU32x4:
+					result.diagnostics.guarded_loads++;
+					break;
+				default: break;
+			}
+		}
+	}
 	result.program = std::move(ir);
 	if (options.dump_ir) {
 		result.decoded_dump = std::move(decoded_dump);
@@ -691,6 +719,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " SPIR-V EmitProgram\n", stage,
 	     ir.shader_hash);
+	const auto spirv_begin = std::chrono::steady_clock::now();
 	auto spirv = Spirv::EmitProgram(ir, options.input_info, push_data, *options.profile,
 	                                options.emit_debug_info);
 	LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
@@ -700,8 +729,19 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
 	CompileResult result;
+	result.emit_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	    std::chrono::steady_clock::now() - spirv_begin).count());
+	for (size_t offset = 5; offset < spirv.size();) {
+		const auto word_count = spirv[offset] >> 16u;
+		if (word_count == 0 || offset + word_count > spirv.size()) break;
+		const auto opcode = static_cast<spv::Op>(spirv[offset] & 0xffffu);
+		result.selection_merges += opcode == spv::OpSelectionMerge;
+		result.phi_nodes += opcode == spv::OpPhi;
+		offset += word_count;
+	}
 	result.spirv   = std::move(spirv);
 	result.program = std::move(ir);
+	result.diagnostics = std::move(translated.diagnostics);
 	if (options.dump_ir) {
 		result.decoded_dump = std::move(translated.decoded_dump);
 		result.ir_dump      = std::move(ir_dump);

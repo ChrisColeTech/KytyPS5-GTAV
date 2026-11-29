@@ -25,12 +25,15 @@
 #include "loader/faultDiagnostics.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/guestTransitionRing.h"
 #include "loader/systemContent.h"
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +41,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -112,6 +116,100 @@ void WidenGta6WatchdogTolerance(uint64_t segment_addr, uint64_t segment_size) {
 			     address);
 		}
 	}
+}
+
+// GTA VI idle-transition instrumentation (KYTY_GTA6_TRANSITION_RING): the six heartbeat stores
+// `mov [heartbeat], rax` become calls to thunks that append one ring record and then perform
+// the original store with rax, preserving every register and the flags. The thunks live in one
+// runtime page next to the image so each site reaches its thunk with a rel32 call.
+constexpr uint64_t Gta6HeartbeatThunkPageAddress = 0x0000000910000000ull;
+constexpr uint64_t Gta6HeartbeatThunkPageSize    = 0x4000;
+
+uint64_t g_gta6_heartbeat_thunk_page = 0;
+
+bool Gta6TransitionRingActive() {
+	static const bool active = [] {
+		if (!IsGta6() || !TransitionRingEnabled()) {
+			return false;
+		}
+		TransitionRingSetThreadIdSource(&Libs::LibKernel::PthreadGetCurrentUniqueId);
+		return true;
+	}();
+	return active;
+}
+
+uint64_t Gta6HeartbeatThunkPage() {
+	if (g_gta6_heartbeat_thunk_page != 0) {
+		return g_gta6_heartbeat_thunk_page;
+	}
+	bool reachable = true;
+	for (const auto& site: Gta6HeartbeatSites) {
+		reachable = reachable && IsWithinCallRel32(site.address + 5, Gta6HeartbeatThunkPageAddress +
+		                                                                  (site.id - 1) * TransitionThunkSize);
+	}
+	if (!reachable) {
+		LOGF("GTA VI transition ring: thunk page 0x%016" PRIx64 " is out of rel32 range; "
+		     "heartbeat sites are not instrumented\n",
+		     Gta6HeartbeatThunkPageAddress);
+		return 0;
+	}
+	const auto page = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+	    Gta6HeartbeatThunkPageAddress, Gta6HeartbeatThunkPageSize,
+	    Common::VirtualMemory::Mode::ExecuteReadWrite, "gta6_heartbeat_thunks");
+	if (page == 0) {
+		LOGF("GTA VI transition ring: thunk page allocation failed; heartbeat sites are not "
+		     "instrumented\n");
+		return 0;
+	}
+	g_gta6_heartbeat_thunk_page = page;
+	return page;
+}
+
+void InstallGta6HeartbeatThunks(uint64_t segment_addr, uint64_t segment_size) {
+#if defined(_M_X64) || defined(__x86_64__)
+	if (!Gta6TransitionRingActive()) {
+		return;
+	}
+	for (const auto& site: Gta6HeartbeatSites) {
+		if (site.address < segment_addr ||
+		    site.address + TransitionHeartbeatStoreSize > segment_addr + segment_size) {
+			continue;
+		}
+		const auto page = Gta6HeartbeatThunkPage();
+		if (page == 0) {
+			return;
+		}
+		const auto thunk = page + (site.id - 1) * TransitionThunkSize;
+		auto*      code  = reinterpret_cast<uint8_t*>(site.address);
+		if (!IsWithinCallRel32(site.address + 5, thunk)) {
+			LOGF("GTA VI transition ring: site %u at 0x%016" PRIx64 " cannot reach thunk "
+			     "0x%016" PRIx64 "; skipped\n",
+			     site.id, site.address, thunk);
+			continue;
+		}
+		if (!IsHeartbeatStoreAt(code, site.address, Gta6HeartbeatAddress)) {
+			LOGF("GTA VI transition ring: site %u at 0x%016" PRIx64
+			     " is not the expected heartbeat store; skipped\n",
+			     site.id, site.address);
+			continue;
+		}
+		uint8_t thunk_bytes[TransitionThunkSize] {};
+		uint8_t call_bytes[TransitionHeartbeatStoreSize] {};
+		if (!BuildTransitionThunk(thunk, site.id, Gta6HeartbeatAddress,
+		                          reinterpret_cast<uint64_t>(&TransitionRingRecordHeartbeat),
+		                          thunk_bytes, sizeof(thunk_bytes)) ||
+		    !BuildTransitionSiteCall(site.address, thunk, call_bytes, sizeof(call_bytes))) {
+			LOGF("GTA VI transition ring: thunk build failed for site %u; skipped\n", site.id);
+			continue;
+		}
+		std::memcpy(reinterpret_cast<void*>(thunk), thunk_bytes, sizeof(thunk_bytes));
+		Common::VirtualMemory::FlushInstructionCache(thunk, sizeof(thunk_bytes));
+		std::memcpy(code, call_bytes, sizeof(call_bytes));
+		LOGF("GTA VI transition ring: heartbeat site %u at 0x%016" PRIx64 " -> thunk 0x%016" PRIx64
+		     "\n",
+		     site.id, site.address, thunk);
+	}
+#endif
 }
 
 } // namespace
@@ -681,6 +779,14 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+bool KytyTryReadGuestMemory(uint64_t address, void* data, uint64_t size) {
+	if (data == nullptr || size == 0 || !IsReadableRange(address, size)) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(address), size);
+	return true;
+}
+
 // Stall-watchdog diagnostics (called from graphicsRun.cpp, gated there): the guest-sync
 // snapshot the crash path prints, without terminating. Every live guest thread's parked
 // rip and the event flag or condvar it waits, plus the global flag statistics with
@@ -731,6 +837,12 @@ void KytyDumpGuestSyncDiagnostics() {
 			if (!thread.waiting_ef.empty()) {
 				std::printf("    ^ waiting on event flag: %s\n", thread.waiting_ef.c_str());
 			}
+			if (thread.waiting_sema != 0) {
+				std::printf("    ^ waiting on sema: 0x%016" PRIx64 "\n", thread.waiting_sema);
+			}
+			if (thread.waiting_equeue != 0) {
+				std::printf("    ^ waiting on equeue: 0x%016" PRIx64 "\n", thread.waiting_equeue);
+			}
 		}
 		ResumeThread(handle);
 		CloseHandle(handle);
@@ -760,6 +872,238 @@ void KytyDumpGuestSyncDiagnostics() {
 		            ef.last_wait_tid, ef.last_signal_tid, ef.key.c_str());
 	}
 	std::fflush(stdout);
+}
+
+namespace {
+
+// Native context of one guest thread, read while suspended, plus the top of its stack.
+struct TransitionThreadSample {
+	bool     ok = false;
+	uint64_t rip = 0, rsp = 0, rbx = 0, rdi = 0, rsi = 0, rbp = 0;
+	uint64_t r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+	uint64_t stack[64] {};
+	size_t   stack_words = 0;
+};
+
+constexpr uint64_t EmulatorImageBase = 0x140000000ull;
+constexpr uint64_t EmulatorImageEnd  = 0x142000000ull;
+constexpr uint64_t GuestImageBase    = 0x900000000ull;
+constexpr uint64_t GuestImageEnd     = 0x9c0000000ull;
+
+bool InEmulatorImage(uint64_t address) {
+	return address >= EmulatorImageBase && address < EmulatorImageEnd;
+}
+
+bool InGuestImage(uint64_t address) {
+	return address >= GuestImageBase && address < GuestImageEnd;
+}
+
+TransitionThreadSample SampleTransitionThread(uint64_t os_thread_id) {
+	TransitionThreadSample sample;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (os_thread_id == 0 || os_thread_id == GetCurrentThreadId()) {
+		return sample;
+	}
+	HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+	                           FALSE, static_cast<DWORD>(os_thread_id));
+	if (handle == nullptr) {
+		return sample;
+	}
+	if (SuspendThread(handle) != static_cast<DWORD>(-1)) {
+		CONTEXT context {};
+		context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+		if (GetThreadContext(handle, &context) != FALSE) {
+			sample.ok  = true;
+			sample.rip = context.Rip;
+			sample.rsp = context.Rsp;
+			sample.rbx = context.Rbx;
+			sample.rdi = context.Rdi;
+			sample.rsi = context.Rsi;
+			sample.rbp = context.Rbp;
+			sample.r12 = context.R12;
+			sample.r13 = context.R13;
+			sample.r14 = context.R14;
+			sample.r15 = context.R15;
+			if (IsReadableRange(context.Rsp, sizeof(sample.stack))) {
+				std::memcpy(sample.stack, reinterpret_cast<const void*>(context.Rsp),
+				            sizeof(sample.stack));
+				sample.stack_words = std::size(sample.stack);
+			}
+		}
+		ResumeThread(handle);
+	}
+	CloseHandle(handle);
+#else
+	(void)os_thread_id;
+#endif
+	return sample;
+}
+
+// Stack words that return into the emulator image name the HLE function a thread is parked
+// in; guest-image words trace the guest call chain that reached it.
+void PrintTransitionSample(size_t index, const TransitionThreadSample& sample) {
+	std::printf("    sample[%zu] rip=0x%016" PRIx64 "%s rsp=0x%016" PRIx64 " regs[rbx=%016" PRIx64
+	            " rdi=%016" PRIx64 " rsi=%016" PRIx64 " rbp=%016" PRIx64 " r12=%016" PRIx64
+	            " r13=%016" PRIx64 " r14=%016" PRIx64 " r15=%016" PRIx64 "]",
+	            index, sample.rip, InGuestImage(sample.rip) ? "(guest)" : "", sample.rsp,
+	            sample.rbx, sample.rdi, sample.rsi, sample.rbp, sample.r12, sample.r13, sample.r14,
+	            sample.r15);
+	int emu_shown = 0, guest_shown = 0;
+	for (size_t w = 0; w < sample.stack_words && (emu_shown < 8 || guest_shown < 12); w++) {
+		const auto word = sample.stack[w];
+		if (InEmulatorImage(word) && emu_shown < 8) {
+			std::printf("%s ret_emu+0x%llx", emu_shown == 0 ? " emu=[" : " ",
+			            static_cast<unsigned long long>(word - EmulatorImageBase));
+			emu_shown++;
+		} else if (InGuestImage(word) && guest_shown < 12) {
+			std::printf("%s ret_guest+0x%llx", guest_shown == 0 ? " guest=[" : " ",
+			            static_cast<unsigned long long>(word - GuestImageBase));
+			guest_shown++;
+		}
+	}
+	if (emu_shown != 0) {
+		std::printf("]");
+	}
+	if (guest_shown != 0) {
+		std::printf("]");
+	}
+	std::printf("\n");
+}
+
+std::string DescribeAgcRecord(const TransitionRingEntry* entry) {
+	if (entry == nullptr) {
+		return "none";
+	}
+	return fmt::format("tid={} caller=0x{:016x} api={} queue={} submission={} packet=0x{:016x} "
+	                   "work=0x{:016x}",
+	                   entry->thread, entry->caller, entry->site, entry->queue,
+	                   entry->submission, entry->value, entry->work);
+}
+
+} // namespace
+
+// One-shot idle-transition snapshot (KYTY_GTA6_TRANSITION_RING), emitted by the GPU stall
+// watchdog: the retained ring, the last heartbeat writer and AGC producers, and where their
+// threads and the flusher thread are parked (three context samples each). `trigger` is
+// "idle", "early-stop" or "pause" (heartbeat still while the host GPU is busy).
+void KytyDumpTransitionSnapshot(uint64_t heartbeat_stopped_ns, bool heartbeat_valid,
+                                uint64_t heartbeat, const char* trigger) {
+	std::array<TransitionRingEntry, TransitionRingCapacity> entries {};
+	const auto                    count = TransitionRingCopy(entries.data(), entries.size());
+	const auto                    now = Common::SteadyNs();
+	std::printf("--- GTA6 IDLE TRANSITION snapshot (trigger=%s): heartbeat_stopped_for=%" PRIu64
+	            "ms heartbeat=%s0x%016" PRIx64 " ring_total=%" PRIu64 " agc_total=%" PRIu64
+	            " ---\n",
+	            trigger != nullptr ? trigger : "?", heartbeat_stopped_ns / 1000000ull,
+	            heartbeat_valid ? "" : "unreadable/", heartbeat, TransitionRingTotal(),
+	            TransitionRingAgcTotal());
+	const TransitionRingEntry* last_writer = nullptr;
+	const TransitionRingEntry* last_dcb    = nullptr;
+	const TransitionRingEntry* last_acb    = nullptr;
+	for (size_t i = 0; i < count; i++) {
+		const auto& entry = entries[i];
+		const auto  age = (now - entry.host_ns) / 1000000ull;
+		if (entry.kind == static_cast<uint32_t>(TransitionRingKind::Heartbeat)) {
+			std::printf("  ring[%zu] seq=%" PRIu64 " HB site=%u tid=%u caller=0x%016" PRIx64
+			            " prev=0x%016" PRIx64 " value=0x%016" PRIx64 " age=%" PRIu64 "ms\n",
+			            i, entry.sequence.load(), entry.site, entry.thread, entry.caller,
+			            entry.previous, entry.value, age);
+			last_writer = &entry;
+		} else {
+			std::printf("  ring[%zu] seq=%" PRIu64 " %s api=%u queue=%u submission=%" PRIu64
+			            " tid=%u caller=0x%016" PRIx64 " packet=0x%016" PRIx64 " work=0x%016" PRIx64
+			            " age=%" PRIu64 "ms\n",
+			            i, entry.sequence.load(),
+			            entry.kind == static_cast<uint32_t>(TransitionRingKind::AgcDcb) ? "DCB"
+			                                                                          : "ACB",
+			            entry.site, entry.queue, entry.submission, entry.thread, entry.caller,
+			            entry.value, entry.work, age);
+			if (entry.kind == static_cast<uint32_t>(TransitionRingKind::AgcDcb)) {
+				last_dcb = &entry;
+			} else {
+				last_acb = &entry;
+			}
+		}
+	}
+	std::printf("  last_writer=%s\n",
+	            last_writer != nullptr
+	                ? fmt::format("site={} tid={} caller=0x{:016x} value=0x{:016x}", last_writer->site,
+	                              last_writer->thread, last_writer->caller, last_writer->value)
+	                      .c_str()
+	                : "none");
+	std::printf("  last_dcb=%s\n", DescribeAgcRecord(last_dcb).c_str());
+	std::printf("  last_acb=%s\n", DescribeAgcRecord(last_acb).c_str());
+
+	std::vector<Libs::LibKernel::PthreadDiagInfo> threads;
+	Libs::LibKernel::PthreadSnapshotDiagnostics(threads);
+	uint32_t flusher_id = 0;
+	for (const auto& thread: threads) {
+		if (thread.entry == Gta6FlusherThreadEntry) {
+			flusher_id = static_cast<uint32_t>(thread.unique_id);
+		}
+	}
+	std::printf("  flusher_thread=%s\n",
+	            flusher_id != 0
+	                ? fmt::format("id={} entry=0x{:016x}", flusher_id, Gta6FlusherThreadEntry)
+	                      .c_str()
+	                : "not found");
+
+	std::vector<uint32_t> focus;
+	const uint32_t        candidates[] = {
+        last_writer != nullptr ? last_writer->thread : 0u, last_dcb != nullptr ? last_dcb->thread : 0u,
+        last_acb != nullptr ? last_acb->thread : 0u, flusher_id};
+	for (const auto id: candidates) {
+		if (id != 0 && std::find(focus.begin(), focus.end(), id) == focus.end()) {
+			focus.push_back(id);
+		}
+	}
+	for (const auto id: focus) {
+		const auto it = std::find_if(threads.begin(), threads.end(), [id](const auto& thread) {
+			return static_cast<uint32_t>(thread.unique_id) == id;
+		});
+		if (it == threads.end()) {
+			std::printf("  thread id=%u: no live guest record\n", id);
+			continue;
+		}
+		std::printf("  thread id=%d os_tid=%" PRIu64 " entry=0x%016" PRIx64
+		            " name=%s wait: ef=\"%s\" cond=\"%s\" sema=0x%016" PRIx64 " equeue=0x%016" PRIx64
+		            "\n",
+		            it->unique_id, it->os_thread_id, it->entry, it->name.c_str(),
+		            it->waiting_ef.c_str(), it->waiting_cond.c_str(), it->waiting_sema,
+		            it->waiting_equeue);
+		int      host_samples = 0, guest_samples = 0, taken = 0;
+		uint64_t first_rip = 0;
+		bool     same_rip = true;
+		for (int k = 0; k < 3; k++) {
+			const auto sample = SampleTransitionThread(it->os_thread_id);
+			if (!sample.ok) {
+				std::printf("    sample[%d] (context unavailable)\n", k);
+				continue;
+			}
+			PrintTransitionSample(static_cast<size_t>(k), sample);
+			taken++;
+			if (taken == 1) {
+				first_rip = sample.rip;
+			}
+			same_rip = same_rip && sample.rip == first_rip;
+			host_samples += InEmulatorImage(sample.rip) ? 1 : 0;
+			guest_samples += InGuestImage(sample.rip) ? 1 : 0;
+			if (k < 2) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+		}
+		const char* verdict = taken == 0 ? "unknown"
+		                          : !same_rip ? "moving (rip changes between samples)"
+		                                      : host_samples == taken
+		                                  ? "parked in host HLE code (identical host rip)"
+		                                  : guest_samples == taken
+		                                        ? "spinning in guest code (identical guest rip)"
+		                                        : "stationary outside both images";
+		std::printf("    verdict: %s\n", verdict);
+	}
+	std::printf("--- GTA6 IDLE TRANSITION snapshot end ---\n");
+	std::fflush(stdout);
+	KytyDumpGuestSyncDiagnostics();
 }
 
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
@@ -987,11 +1331,17 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		if (!thread.waiting_cond.empty()) {
 			std::printf("    ^ waiting on condvar: %s\n", thread.waiting_cond.c_str());
 		}
-		if (!thread.waiting_ef.empty()) {
-			std::printf("    ^ waiting on event flag: %s\n", thread.waiting_ef.c_str());
-		}
+			if (!thread.waiting_ef.empty()) {
+				std::printf("    ^ waiting on event flag: %s\n", thread.waiting_ef.c_str());
+			}
+			if (thread.waiting_sema != 0) {
+				std::printf("    ^ waiting on sema: 0x%016" PRIx64 "\n", thread.waiting_sema);
+			}
+			if (thread.waiting_equeue != 0) {
+				std::printf("    ^ waiting on equeue: 0x%016" PRIx64 "\n", thread.waiting_equeue);
+			}
 			// The process is about to terminate; leaving the thread suspended is fine.
-			CloseHandle(handle);
+		CloseHandle(handle);
 		}
 		std::vector<Libs::LibKernel::CondDiagInfo> conds;
 		Libs::LibKernel::PthreadDumpCondDiag(conds);
@@ -1664,6 +2014,11 @@ void RuntimeLinker::Clear() {
 	g_unresolved_stub_thunk_offset = 0;
 	g_stubbed_imports.clear();
 	g_unresolved_stub_call_log_count.store(0);
+	if (g_gta6_heartbeat_thunk_page != 0) {
+		EXIT_IF(!Libs::LibKernel::Memory::FreeGuestMemory(g_gta6_heartbeat_thunk_page,
+		                                                  Gta6HeartbeatThunkPageSize));
+		g_gta6_heartbeat_thunk_page = 0;
+	}
 	if (g_invalid_memory != 0) {
 		EXIT_IF(!Libs::LibKernel::Memory::FreeGuestMemory(g_invalid_memory, 4096));
 		g_invalid_memory = 0;
@@ -2001,6 +2356,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			if (Common::VirtualMemory::IsExecute(mode)) {
 				PatchGuestCode(segment_addr, segment_memory_size);
 				WidenGta6WatchdogTolerance(segment_addr, segment_memory_size);
+				InstallGta6HeartbeatThunks(segment_addr, segment_memory_size);
 				executable_segments.emplace_back(segment_addr, segment_file_size);
 			}
 

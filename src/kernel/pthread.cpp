@@ -408,6 +408,9 @@ struct PthreadPrivate {
 	std::string            waiting_ef_key;
 	uint64_t               waiting_ef_bits = 0;
 	uint32_t               waiting_ef_mode = 0;
+	// Sema / equeue wait annotations (pointer only).
+	const void*            waiting_sema   = nullptr;
+	const void*            waiting_equeue = nullptr;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	uintptr_t guest_host_gs8;
 	uintptr_t guest_host_gs10;
@@ -1594,6 +1597,8 @@ void PthreadPool::SnapshotDiag(std::vector<PthreadDiagInfo>& out) {
 			info.waiting_ef = fmt::format("{} bits=0x{:016x} mode=0x{:x}", p->waiting_ef_key,
 			                              p->waiting_ef_bits, p->waiting_ef_mode);
 		}
+		info.waiting_sema  = reinterpret_cast<uint64_t>(p->waiting_sema);
+		info.waiting_equeue = reinterpret_cast<uint64_t>(p->waiting_equeue);
 		out.push_back(info);
 	}
 }
@@ -1617,6 +1622,30 @@ void PthreadClearWaitingEventFlag(const void* ef) {
 		g_pthread_self->waiting_ef_key.clear();
 		g_pthread_self->waiting_ef_bits = 0;
 		g_pthread_self->waiting_ef_mode = 0;
+	}
+}
+
+void PthreadSetWaitingSema(const void* sema) {
+	if (g_pthread_self != nullptr) {
+		g_pthread_self->waiting_sema = sema;
+	}
+}
+
+void PthreadClearWaitingSema(const void* sema) {
+	if (g_pthread_self != nullptr && g_pthread_self->waiting_sema == sema) {
+		g_pthread_self->waiting_sema = nullptr;
+	}
+}
+
+void PthreadSetWaitingEqueue(const void* equeue) {
+	if (g_pthread_self != nullptr) {
+		g_pthread_self->waiting_equeue = equeue;
+	}
+}
+
+void PthreadClearWaitingEqueue(const void* equeue) {
+	if (g_pthread_self != nullptr && g_pthread_self->waiting_equeue == equeue) {
+		g_pthread_self->waiting_equeue = nullptr;
 	}
 }
 

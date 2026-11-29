@@ -240,6 +240,7 @@ public:
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
 	void Wait(VideoOutConfig& cfg, int index);
+	std::string Diagnostics();
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
@@ -258,6 +259,18 @@ private:
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
 	};
+	struct Lifecycle {
+		uint64_t id = 0;
+		uint64_t group = 0;
+		uint64_t time_ns = 0;
+		int      bus = 0;
+		int      index = 0;
+		int64_t  flip_arg = 0;
+		FlipRequestSource source = FlipRequestSource::Cpu;
+		RequestState state = RequestState::Reserved;
+		const char* action = "";
+	};
+	void Record(const Request& request, const char* action);
 
 	Graphics::Presenter& m_presenter;
 	const uint32_t       m_width;
@@ -268,6 +281,7 @@ private:
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
+	std::deque<Lifecycle> m_lifecycle;
 	uint64_t             m_next_request_id = 1;
 };
 
@@ -656,13 +670,16 @@ std::string VideoOutPresentationStatsString() {
 	const auto last_ns   = g_pres_last_flip_ns.load(std::memory_order_relaxed);
 	const auto age_ms    = last_ns == 0 || now < last_ns ? 0 : (now - last_ns) / 1000000ull;
 	return fmt::format(" vblanks={} flips={} requests={} completes={} triggers={}"
-	                   " last_flip_age={}ms",
+	                   " last_flip_age={}ms{}",
 	                   g_pres_vblanks.load(std::memory_order_relaxed),
 	                   g_pres_flips.load(std::memory_order_relaxed),
 	                   g_pres_requests.load(std::memory_order_relaxed),
 	                   g_pres_completes.load(std::memory_order_relaxed),
 	                   g_pres_triggers.load(std::memory_order_relaxed),
-	                   static_cast<unsigned long long>(age_ms));
+	                   static_cast<unsigned long long>(age_ms),
+	                   g_video_out_driver != nullptr
+	                       ? g_video_out_driver->State().GetFlipQueue().Diagnostics()
+	                       : std::string {});
 }
 
 VideoOutDriver::Impl::~Impl() {
@@ -919,6 +936,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 				}
 				cfg.flip_status.flipPendingNum--;
 				cfg.flip_status.gcQueueNum -= it->source == FlipRequestSource::GpuEop;
+				Record(*it, "replaced");
 				if (it->state == RequestState::Ready) {
 					m_presenter.Discard(*it->frame);
 					it = queue->erase(it);
@@ -958,6 +976,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	}
 
 	pending.push_back(r);
+	Record(pending.back(), "reserved");
 	request_id = r.id;
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
 
@@ -968,6 +987,34 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	}
 
 	return true;
+}
+
+void FlipQueue::Record(const Request& request, const char* action) {
+	m_lifecycle.push_back({request.id, request.group, Common::SteadyNs(), request.cfg->bus,
+	                       request.index, request.flip_arg, request.source, request.state, action});
+	while (m_lifecycle.size() > 64) m_lifecycle.pop_front();
+}
+
+std::string FlipQueue::Diagnostics() {
+	Common::LockGuard lock(m_mutex);
+	std::array<uint32_t, 3> states {};
+	for (const auto& request: m_requests) states[static_cast<size_t>(request.state)]++;
+	std::string pending;
+	for (const auto& request: m_requests) {
+		if (pending.size() >= 512) break;
+		pending += fmt::format(" {}/g{}/b{}/i{}/s{}", request.id, request.group,
+		                       request.cfg->bus, request.index,
+		                       static_cast<uint32_t>(request.state));
+	}
+	std::string recent;
+	const auto begin = m_lifecycle.size() > 12 ? m_lifecycle.size() - 12 : 0;
+	for (size_t i = begin; i < m_lifecycle.size(); ++i) {
+		const auto& event = m_lifecycle[i];
+		recent += fmt::format(" {}/{}", event.id, event.action);
+	}
+	return fmt::format(" flipq(reserved={} ready={} presenting={} cpu={} cancelled={} pending:[{}]"
+	                   " recent:[{}])", states[0], states[1], states[2], m_cpu_requests.size(),
+	                   m_cancelled_requests.size(), pending, recent);
 }
 
 FlipQueue::~FlipQueue() {
@@ -995,6 +1042,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 				continue;
 			}
 			if (it->state == RequestState::Reserved) {
+				Record(*it, "cancel-pending");
 				auto cancelled = it++;
 				m_cancelled_requests.splice(m_cancelled_requests.end(), *queue, cancelled);
 				continue;
@@ -1002,6 +1050,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 			if (it->frame != nullptr) {
 				frames.push_back(it->frame);
 			}
+			Record(*it, "cancel-ready");
 			it = queue->erase(it);
 		}
 	}
@@ -1096,6 +1145,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	}
 	prepared->frame               = frame;
 	prepared->premultiplied_alpha = premultiplied_alpha;
+	Record(*prepared, "prepared");
 	if (FlipTraceEnabled()) {
 		LOGF("\tFLIPT prepare id=%llu\n", static_cast<unsigned long long>(request_id));
 	}
@@ -1111,12 +1161,14 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
+		Record(*request, "completed-ready");
 		m_mutex.Unlock();
 		return;
 	}
 	auto  cancelled = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
 	                               [request_id](const auto& r) { return r.id == request_id; });
 	auto* frame     = cancelled->frame;
+	Record(*cancelled, "completed-cancelled");
 	m_cancelled_requests.erase(cancelled);
 	m_done_cond_var.SignalAll();
 	m_mutex.Unlock();
@@ -1231,7 +1283,9 @@ bool FlipQueue::Flip() {
 			continue;
 		}
 		if (!due) {
-			it++->state = RequestState::Ready;
+			it->state = RequestState::Ready;
+			Record(*it, "not-due");
+			it++;
 			continue;
 		}
 		auto& r = *it;
@@ -1252,6 +1306,7 @@ bool FlipQueue::Flip() {
 			     r.cfg->flip_status.gcQueueNum);
 		}
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+		Record(r, "presented-triggered");
 		it = m_requests.erase(it);
 	}
 	m_done_cond_var.SignalAll();

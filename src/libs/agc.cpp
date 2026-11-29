@@ -4330,9 +4330,18 @@ struct TessellationDriverState {
 
 static TessellationDriverState g_tessellation_driver_state {};
 
-static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
+static GuestGpu::SubmitProvenance submit_provenance(uint32_t api, const void* packet,
+	                                                const void* caller) {
+	return {.caller = reinterpret_cast<uint64_t>(caller),
+	        .packet = reinterpret_cast<uint64_t>(packet),
+	        .guest_thread = static_cast<uint32_t>(LibKernel::PthreadGetthreadid()),
+	        .api = api};
+}
+
+static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords,
+	                   GuestGpu::SubmitProvenance provenance) {
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
-	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
+	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, provenance);
 }
 
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
@@ -4345,7 +4354,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
 	         "\t flags  = 0x%02" PRIx8 "\n",
 	         reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
-	submit_dcb(packet->addr, packet->dw_num);
+	submit_dcb(packet->addr, packet->dw_num,
+	           submit_provenance(1, packet, __builtin_return_address(0)));
 
 	return OK;
 }
@@ -4379,20 +4389,22 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiDcbs(uint32_t* const* dcb_gpu_addrs,
 		         i, reinterpret_cast<uint64_t>(dcb), i, size_in_dwords);
 
 		if (dcb != nullptr) {
-			submit_dcb(dcb, size_in_dwords);
+			submit_dcb(dcb, size_in_dwords,
+			           submit_provenance(2, dcb_gpu_addrs, __builtin_return_address(0)));
 		}
 	}
 
 	return OK;
 }
 
-static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
+static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords,
+	                   GuestGpu::SubmitProvenance provenance) {
 	if (acb == nullptr || size_in_dwords == 0) {
 		return;
 	}
 
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
-	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
+	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords}, provenance);
 }
 
 static uint32_t get_driver_queue(const void* queue_context) {
@@ -4401,15 +4413,16 @@ static uint32_t get_driver_queue(const void* queue_context) {
 	return queue;
 }
 
-static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t size_in_dwords) {
+static void submit_command_buffer(uint32_t queue, uint32_t* commands, uint32_t size_in_dwords,
+	                              GuestGpu::SubmitProvenance provenance) {
 	if (commands == nullptr || size_in_dwords == 0) {
 		return;
 	}
 
 	if (queue >= 0x20 && queue < 0x58) {
-		submit_acb(queue, commands, size_in_dwords);
+		submit_acb(queue, commands, size_in_dwords, provenance);
 	} else {
-		submit_dcb(commands, size_in_dwords);
+		submit_dcb(commands, size_in_dwords, provenance);
 	}
 }
 
@@ -4431,7 +4444,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitCommandBuffer(void* queue_context, const Packet
 	         "\t flags = 0x%02" PRIx8 "\n",
 	         queue, reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
-	submit_command_buffer(queue, packet->addr, packet->dw_num);
+	submit_command_buffer(queue, packet->addr, packet->dw_num,
+	                      submit_provenance(3, packet, __builtin_return_address(0)));
 	return OK;
 }
 
@@ -4454,7 +4468,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiCommandBuffers(void*            queue_cont
 
 	const uint32_t queue = get_driver_queue(queue_context);
 	for (uint32_t i = 0; i < count; i++) {
-		submit_command_buffer(queue, command_buffers[i], sizes_in_dwords[i]);
+		submit_command_buffer(queue, command_buffers[i], sizes_in_dwords[i],
+		                      submit_provenance(4, command_buffers, __builtin_return_address(0)));
 	}
 	return OK;
 }
@@ -4474,7 +4489,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitAcb(uint32_t queue, const Packet* packet) {
 	         "\t flags = 0x%02" PRIx8 "\n",
 	         reinterpret_cast<uint64_t>(packet->addr), packet->dw_num, packet->flags);
 
-	submit_acb(queue, packet->addr, packet->dw_num);
+	submit_acb(queue, packet->addr, packet->dw_num,
+	           submit_provenance(5, packet, __builtin_return_address(0)));
 	return OK;
 }
 
@@ -4494,7 +4510,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiAcbs(uint32_t queue, uint32_t* const* acbs
 	}
 
 	for (uint32_t i = 0; i < count; i++) {
-		submit_acb(queue, acbs[i], sizes_in_dwords[i]);
+		submit_acb(queue, acbs[i], sizes_in_dwords[i],
+		           submit_provenance(6, acbs, __builtin_return_address(0)));
 	}
 
 	return OK;

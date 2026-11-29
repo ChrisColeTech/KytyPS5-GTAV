@@ -29,8 +29,101 @@ PM4 producer and zero correctness counters. Immediate release publication did no
 and was removed. Exact logs and the remaining producer-trace action are in
 `D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 14.
 
-Branch: `gta6` at `16513317` (production changes at `e669a5cf`, previous production
-change `30c29645`). Base: upstream KytyPS5 main
+2026-11-29 provenance correction: request/completion minus trigger count is normal vblank queue
+depth, not lost notification. Bounded lifecycle history proved the two outstanding requests were
+`Ready` and one was `not-due`; presented flip count and trigger count remain exactly equal. The
+corresponding GPU 1 parity fixture passes. A separate release-label defect was then proven and
+fixed: an overlapping GPU-dirty label could fault recursively from its deferred callback. Such
+labels now finish/read back on the GPU thread before publication; adjacent labels retain deferred
+backing-alias publication. After that fix, the terminal host readback deadlock disappeared.
+
+The current blocker is guest-side `dependency@0x100242fa040` in
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-083425`: 66 waits versus 65 signals, waiter thread 15,
+wait caller `0x0000000908481d3e`, signal caller `0x00000009008de915`, signal thread 7. The guest
+watchdog fires after 422 seconds with zero emulator correctness counters and healthy presentation.
+Full evidence and tests are in
+`D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 15.
+
+2026-11-29 dependency correction: `dependency@0x100242fa040` is not missing a transition. Its
+counts advance from 66/65 to 67/66 in one run, proving the producer signals and the consumer
+immediately enters the next generation. Guest continuation `0x00000009008de915` is part of a
+lock-free work-ring insertion and wakeup path. The current limit is the guest render-heartbeat
+sentinel after upstream work stops, not video-out delivery, event-flag semantics, or the resolved
+host readback cycle. `D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 16
+contains the corrected evidence and exact run/test paths.
+
+2026-11-29 fresh investigation update: heartbeat `0x000000090e0e75d0` is a native-clock timestamp.
+Its complete direct writer set is `0x0000000901a1d802`, `0x0000000901a1da08`,
+`0x00000009021d15d1`, `0x00000009021d168e`, `0x00000009021d17e8`, and
+`0x00000009021d197f`; the watchdog resets on any changed value. AGC ledger records now carry guest
+thread/caller/API/packet provenance. Fresh runs identify thread 19/caller
+`0x00000009000b4916` as the graphics DCB producer and `0x0000000908524e80` as a compute ACB caller.
+A bounded formatted-store table format/stride-consistency defect was fixed; the full resource
+tracking suite still fails at a later unproved induction/indexed-byte-offset proof case.
+No run reached gameplay. `D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 17
+records every fresh run and the unresolved post-title `0xCFFFFFFF`, which does not yet have enough
+evidence to classify as external.
+
+2026-11-29 upstream/fork execution update: bounded opt-in shader attribution is implemented under
+`KYTY_SHADER_ATTRIBUTION` and captured in
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-104621` (cold, clean exit at 105 s) and
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-104815` (warm, 601 s). No captured module had a resolved
+jump table, so PR #1978 was not applicable. Guarded-load density exists, but the warm critical path
+is overwhelmingly speculative compute-pipeline queue delay, so the memory-model-risky PR #1977 was
+not ported. The top warm key `6b9b828b7839bce1` accumulated 5,201,746 ms across 188 records, of
+which 5,170,194 ms was queue delay. Full evidence, fields, test logs, and the next provenance-based
+experiment are in `D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 18.
+Gameplay remains unreached. Final acceptance is blocked locally by the later packed-material
+resource-tracking regression and the storage-readback portion of the broad GPU-command-lane fixture;
+neither is classified as external.
+
+2026-11-29 continuation: the `3f68a283` provenance subset and a proven local coalescing fix are now
+retained. Exact GPU-dirty byte ranges suppress only speculative descriptor/SRT compilation; adjacent
+and CPU-stable ranges remain eligible, publication/readback restores eligibility, and execution
+always uses authoritative bytes. Still-running speculative ProgramKeys are no longer erased and
+duplicated, and speculative modules no longer create compute pipelines before execution validates
+their full specialization. In the final same-executable/cache A/B, speculative pipeline records
+fell from 1,744 to zero and the five measured storm keys fell from 5,274,148 cumulative queue ms to
+29 ms. Flip parity remained exact and every correctness counter stayed zero. Full resource tracking
+and the broad GPU-command-lane suite now pass; the latter test's storage-readback crash was a
+stack-label lifetime error under deferred publication. A retained 20-minute run reached
+VS132/PS579/CS2558/GS190 but did not leave loading. Exact tests, paths, and A/B tables are in
+`D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 19.
+Final-binary confirmation is `E:\Games\PS5\GTA6-Kyty-run\runs\20261129-124837`: 603 s,
+VS121/PS499/CS2591/GS122, exact 1410-event flip parity, zero correctness counters, and no host
+exception or device loss. Loading still did not exit.
+
+2026-11-29 warm-restore continuation: shader-store restoration is capped at four workers after
+12-way `vkCreateShaderModule` restoration proved nondeterministic. With a validated driver cache,
+compute and stored graphics pipelines are created on first use; stored graphics keys remain
+placeholders so runtime creation does not duplicate store records. The exact dependency wait is
+240 seconds by default and still terminates rather than skipping required work. The corrected
+image-range heartbeat diagnostic proves final run
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-162514` restored in 88,943 ms and then stopped guest
+submissions at 1,549 requests. At the first stall snapshot the host GPU had zero queued
+submissions, commands, or compiles and zero correctness counters. The heartbeat and guest producer
+stop together; the remaining blocker is upstream guest render/update or service scheduling, not a
+host GPU queue dependency. Final executable SHA-256 is
+`D016340A9CBC42F85B39E63D03CACBCB96422AFD0C87915D4615D9829D4FB7EE`. Gameplay remains unreached.
+
+2026-11-29 transition-ring update: a behavior-neutral 64-entry transition ring now records every
+heartbeat store (six loader thunks) and every AGC DCB/ACB enqueue with guest thread, caller and
+packet, and the GPU stall watchdog emits one bounded snapshot at the first sustained idle
+(`KYTY_GTA6_TRANSITION_RING`). Static mapping found no single common gate: the frame tick is
+paced by a guest TSC frame pacer and a `lock cmpxchg` handshake on `0x90afaedf0`, the loading
+pump by a guest work flag plus `Usleep`, the flusher thread by event flags; the watchdog itself
+also stores to the heartbeat at four reset sites. The deterministic instrumentation test
+`guest_transition_ring_tests` passes. The one permitted game run
+`E:\Games\PS5\GTA6-Kyty-run\runs\20261129-174558` (5.05 minutes, warm store, GPU 1) instrumented
+all six sites and ran with zero correctness counters, but **the `162514` idle transition did not
+reproduce**: the game passed flip request 1549 and reached 3614, three transient 20-second
+pauses resumed by themselves, and the cap arrived during a compile-bound pause (heartbeat still
+26 s, `compiles+230`, 18 blocked submissions). No snapshot was captured, the Step-4 question is
+unanswered, no branch was taken, no fix is justified, and the second run was not authorized.
+Full record: `D:\Projects\KytyPS5-GTAV\docs\GTA6_BRINGUP_COMPLETION_PLAN.md` section 21.
+
+Branch: `gta6` at `bf25d043` (production changes at `e669a5cf`, previous production
+change `30c29645`; the transition-ring work is uncommitted in the worktree). Base: upstream KytyPS5 main
 `61db2f88` + Sparky-us `gta6-download-01` shim (`6dd1568b`). 91 files, +7,746 lines
 vs base. `D:\Projects\KytyPS5-GTAV\docs\BUILD_ENVIRONMENT_GUIDE.md` is the build guide; this doc is the
 bring-up state and remaining work.
@@ -138,6 +231,9 @@ $env:KYTY_STALL_TOPOLOGY='1'; $env:KYTY_GPU_WATCHDOG='1'; $env:KYTY_PROGKEY_STAT
 powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Projects\KytyPS5-GTAV\contrib\gta6\Test-GTA6.ps1" -TimeoutMin 12 -AutoCrossRepeat 200
 Remove-Item Env:KYTY_ASYNC_MODULE, Env:KYTY_PREFETCH, Env:KYTY_ASYNC_WORKERS, Env:KYTY_STALL_TOPOLOGY, Env:KYTY_GPU_WATCHDOG, Env:KYTY_PROGKEY_STATS
 ```
+For the explicit GPU 1 adapter or the transition ring, call the script from a PowerShell session
+(`& .\Test-GTA6.ps1 -TimeoutMin 5 -ExtraArgs @('--gpu','1')`); `powershell -File` passes the
+array literal as text and the harness aborts before launching.
 Runs land in `E:\Games\PS5\GTA6-Kyty-run\runs\<stamp>\{stdout.log,stderr.log,summary.txt,crash-report.txt}`;
 guest printf in `E:\Games\PS5\GTA6-Kyty-run\_kyty.txt` (overwritten per run; traces can be GB).
 Symbolize: `python "D:\Projects\KytyPS5-GTAV\contrib\gta6\symbolize.py" --map "D:\Projects\KytyPS5-GTAV\_Build\gta6\kyty_emulator_clang_lld_link.map" --log <absolute-stdout-log>`.
@@ -166,7 +262,11 @@ Watch: `gpu thread: … skips=` (must be ~0), `presentation: … flips/last_flip
   `DEP_FILE = _deps\openxr-build\src\loader\CMakeFiles\openxr_loader.dir\loader.rc.res.d`
   on that edge in `D:\Projects\KytyPS5-GTAV\_Build\gta6\build.ninja`.
 - **Reconfigure** may hit "zarchive patch does not apply": delete
-  `D:\Projects\KytyPS5-GTAV\_Build\gta6\_deps\zarchive_source-*`, retry.
+  `D:\Projects\KytyPS5-GTAV\_Build\gta6\_deps\zarchive_source-*`, retry. Without network,
+  `git -C D:\Projects\KytyPS5-GTAV\_Build\gta6\_deps\zarchive_source-src checkout -- .` restores
+  the two patched files and the patch applies again. Any new file under `src/` re-globs and
+  reconfigures on the next build, which reverts the OpenXR RC rule above: reconfigure first,
+  restore the rule, then build.
 - **Shader store**: `E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\PPSA38500.shaders` (first 8 bytes = BuildStamp
   from exe mtime; any rebuild invalidates it) + `E:\Games\PS5\GTA6-Kyty-run\_PipelineCache\PPSA38500.bin` (driver cache).
   Warm = second run of the same exe. Force-kills truncate the store → odd behavior
@@ -195,7 +295,10 @@ Watch: `gpu thread: … skips=` (must be ~0), `presentation: … flips/last_flip
 `KYTY_GTA6_WATCHDOG_COUNT` (300) · `KYTY_STALL_TOPOLOGY` · `KYTY_GPU_WATCHDOG` ·
 `KYTY_PROGKEY_STATS` · `KYTY_IMAGE_HEAP_STATS` · `KYTY_GPU_WORK_TRACE` ·
 `KYTY_SHADER_ID_LOG` · `KYTY_DISPATCH_DUMP_ID` · `KYTY_FLUSH_DISPATCHES` (forensics) ·
-`KYTY_VALIDATION_NONFATAL` · `KYTY_NO_PIPELINE_CACHE_SAVE` · `KYTY_PREFETCH_GRAPHICS` (on).
+`KYTY_VALIDATION_NONFATAL` · `KYTY_NO_PIPELINE_CACHE_SAVE` · `KYTY_PREFETCH_GRAPHICS` (on) ·
+`KYTY_GTA6_TRANSITION_RING` (off; six heartbeat-store thunks, AGC provenance ring, one-shot
+idle snapshot) · `KYTY_GTA6_EARLY_STOP_IDLE_S` (0; snapshot then window-close exit with status
+`0x6A06`) · `KYTY_GTA6_PAUSE_SNAPSHOT_S` (0; one snapshot when only the heartbeat is still).
 
 ## 7. Guest/emulator map (from RE)
 
@@ -228,7 +331,9 @@ Watch: `gpu thread: … skips=` (must be ~0), `presentation: … flips/last_flip
 - `D:\Projects\KytyPS5-GTAV\src\graphics\host_gpu\renderer\{commandScheduler,masterSemaphore,renderDraw,renderCompute,bufferCache,imageHeap}.cpp`
   — submission/semaphore/flips, vertex/indirect bounds, caches.
 - `D:\Projects\KytyPS5-GTAV\src\loader\runtimeLinker.cpp`, `D:\Projects\KytyPS5-GTAV\src\loader\guestInstructionPatcher.cpp` — crash
-  dumps; load-time patches (watchdog widening, CLZERO).
+  dumps; load-time patches (watchdog widening, heartbeat-store thunks, CLZERO).
+- `D:\Projects\KytyPS5-GTAV\src\loader\guestTransitionRing.{h,cpp}` — 64-entry heartbeat/AGC ring, thunk builder, one-shot idle/pause tracker.
+- `D:\Projects\KytyPS5-GTAV\tests\GuestTransitionRingTests.cpp` — `guest_transition_ring_tests` (CTest `gta6_transition_ring`).
 - `D:\Projects\KytyPS5-GTAV\contrib\gta6\*` — `D:\Projects\KytyPS5-GTAV\contrib\gta6\Setup-GameDir.ps1`, `D:\Projects\KytyPS5-GTAV\contrib\gta6\Start-GTA6.ps1`, `D:\Projects\KytyPS5-GTAV\contrib\gta6\Test-GTA6.ps1`, `D:\Projects\KytyPS5-GTAV\contrib\gta6\symbolize.py`.
 
 ## 9. Verification record (best runs)

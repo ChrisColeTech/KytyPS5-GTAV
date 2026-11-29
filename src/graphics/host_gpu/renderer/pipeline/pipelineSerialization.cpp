@@ -37,6 +37,8 @@ using ShaderRecompiler::IR::Writer;
 
 enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout };
 
+constexpr size_t RestoreThreads = 4;
+
 // Precedes each record's zstd frame.
 struct Frame {
 	uint32_t compressed_size = 0;
@@ -91,8 +93,8 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
-	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, shader_hash] = stage;
+	IoAll(io, id, info, specialization, rect_parameters, mesh_task, shader_hash);
 }
 
 } // namespace
@@ -167,15 +169,36 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
 	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
+	    std::min(Common::ParallelThreads(), RestoreThreads)));
 	auto       records = std::span<const uint8_t>(bytes);
 	const bool reusable =
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
 	if (reusable) {
 		records = records.subspan(header.size());
 		const auto record_bytes = records.size();
-		while (LoadRecord(records)) {
+		std::vector<std::span<const uint8_t>> frames;
+		auto scan = records;
+		while (scan.size() >= sizeof(Frame)) {
+			Frame frame;
+			std::memcpy(&frame, scan.data(), sizeof(frame));
+			if (scan.size() - sizeof(frame) < frame.compressed_size) break;
+			const auto size = sizeof(frame) + frame.compressed_size;
+			const auto compressed = scan.subspan(sizeof(frame), frame.compressed_size);
+			if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
+			    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) break;
+			frames.push_back(scan.first(size));
+			scan = scan.subspan(size);
 		}
+		std::vector<uint8_t> valid(frames.size());
+		Common::ParallelFor(frames.size(), [&](size_t index) {
+			auto frame = frames[index];
+			valid[index] = LoadRecord(frame) && frame.empty();
+		}, RestoreThreads);
+		size_t kept = 0;
+		while (kept < valid.size() && valid[kept] != 0) ++kept;
+		size_t kept_bytes = 0;
+		for (size_t index = 0; index < kept; ++index) kept_bytes += frames[index].size();
+		records = records.subspan(kept_bytes);
 		if (!records.empty()) {
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "Shader cache: damaged tail at byte {} ({} bytes discarded)\n",
@@ -193,13 +216,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	const bool parallel_warmup = !m_driver_cache_loaded;
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
-	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node, parallel_warmup] {
-			CreateGraphicsPipeline(node.second, node.first, modules, parallel_warmup);
-		});
+	if (!m_driver_cache_loaded) {
+		for (auto& node: m_graphics_pipelines) {
+			jobs.emplace_back([this, &modules, &node, parallel_warmup] {
+				CreateGraphicsPipeline(node.second, node.first, modules, parallel_warmup);
+			});
+		}
 	}
 	// A compute pipeline depends only on its module.
 	for (const auto* module: modules | std::views::values) {
+		// A loaded driver cache makes first-use compute creation cheap. Avoid thousands of eager
+		// calls for stored modules the guest may not execute during this launch.
+		if (m_driver_cache_loaded) break;
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
 			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id],
 			                   parallel_warmup] {
@@ -214,8 +242,10 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		MergeWorkerPipelineCaches();
 	}
 	// A key with a stage missing from the store keeps no pipeline.
-	std::erase_if(m_graphics_pipelines,
-	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
+	if (!m_driver_cache_loaded) {
+		std::erase_if(m_graphics_pipelines,
+		              [](const auto& entry) { return entry.second.pipeline == nullptr; });
+	}
 	if (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty()) {
 		if (!m_driver_cache_loaded) {
 			// The module store just rebuilt every pipeline and there was no usable .bin.
@@ -300,14 +330,18 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			        VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule)),
 			    fmt::ptr(spirv.data()), reinterpret_cast<uintptr_t>(spirv.data()) & 63u,
 			    std::hash<std::thread::id>{}(std::this_thread::get_id())));
-			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
-			if (inserted &&
-			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
-				m_program_cache.erase(program);
-				return false;
-			}
 			module.module = CompileSPV(spirv, m_graphics.device);
-			program->second.modules.push_back(std::move(module));
+			{
+				std::scoped_lock lock(m_warmup_mutex);
+				const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
+				if (inserted &&
+				    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
+					m_program_cache.erase(program);
+					m_graphics.device.destroyShaderModule(module.module, nullptr);
+					return false;
+				}
+				program->second.modules.push_back(std::move(module));
+			}
 			break;
 		}
 		case Record::GraphicsPipeline: {
@@ -317,7 +351,10 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			// WarmUp creates the pipeline once every record is loaded.
-			m_graphics_pipelines.try_emplace(key);
+			{
+				std::scoped_lock lock(m_warmup_mutex);
+				m_graphics_pipelines.try_emplace(key);
+			}
 			break;
 		}
 		case Record::TessellationLayout: {
@@ -327,7 +364,10 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (!complete()) {
 				return false;
 			}
-			m_tess_layouts.try_emplace(key, layout);
+			{
+				std::scoped_lock lock(m_warmup_mutex);
+				m_tess_layouts.try_emplace(key, layout);
+			}
 			break;
 		}
 		default: return false;

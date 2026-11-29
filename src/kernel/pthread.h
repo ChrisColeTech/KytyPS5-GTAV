@@ -47,6 +47,9 @@ struct PthreadDiagInfo {
 	uint64_t stack_addr   = 0;
 	std::string waiting_cond;
 	std::string waiting_ef;
+	// Objects of a parked KernelWaitSema / KernelWaitEqueue call (pointers only).
+	uint64_t waiting_sema  = 0;
+	uint64_t waiting_equeue = 0;
 };
 
 // Aggregated condvar activity: how many waits started on each condvar and how
@@ -64,6 +67,11 @@ void PthreadDumpCondDiag(std::vector<CondDiagInfo>& out);
 // guest thread as blocked in KernelWaitEventFlag on the given flag.
 void PthreadSetWaitingEventFlag(const void* ef, std::string key, uint64_t bits, uint32_t mode);
 void PthreadClearWaitingEventFlag(const void* ef);
+// Pointer-only wait annotations for the sema and equeue wait paths (no formatting).
+void PthreadSetWaitingSema(const void* sema);
+void PthreadClearWaitingSema(const void* sema);
+void PthreadSetWaitingEqueue(const void* equeue);
+void PthreadClearWaitingEqueue(const void* equeue);
 
 // Unique id of the calling guest thread, 0 on a non-guest host thread.
 int PthreadGetCurrentUniqueId();

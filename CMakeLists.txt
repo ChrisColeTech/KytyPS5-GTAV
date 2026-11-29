@@ -705,6 +705,13 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 target_link_libraries(sync_on_address_tests common)
 target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
 
+add_executable(guest_transition_ring_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestTransitionRingTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/guestTransitionRing.cpp"
+)
+target_link_libraries(guest_transition_ring_tests common xbyak::xbyak)
+target_include_directories(guest_transition_ring_tests PRIVATE ${inc_headers})
+
 add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
 )
@@ -860,6 +867,9 @@ if(BUILD_TESTING)
 	add_test(NAME gta6_cross_queue_release
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --cross-queue-release-only)
 	set_tests_properties(gta6_cross_queue_release PROPERTIES TIMEOUT 30)
+	add_test(NAME gta6_transition_ring
+		COMMAND $<TARGET_FILE:guest_transition_ring_tests>)
+	set_tests_properties(gta6_transition_ring PROPERTIES TIMEOUT 30)
 	add_test(NAME shader_recompiler_integer16_ternary
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --integer16-ternary-only)
 	add_test(NAME shader_recompiler_mad_u16

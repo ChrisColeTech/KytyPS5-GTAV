@@ -66,6 +66,12 @@ const char** GetArgv() {
 
 static KYTY_SYSV_ABI void exit(int code) {
 	PRINT_NAME();
+	std::printf("Guest libc exit: code=%d (0x%08x) caller=0x%016llx tid=%d\n", code,
+	            static_cast<uint32_t>(code),
+	            static_cast<unsigned long long>(
+	                reinterpret_cast<uint64_t>(__builtin_return_address(0))),
+	            LibKernel::PthreadGetthreadid());
+	std::fflush(stdout);
 
 	::exit(code);
 }

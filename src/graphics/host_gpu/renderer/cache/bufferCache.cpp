@@ -166,6 +166,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
 		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    {
+			    std::scoped_lock provenance_lock(m_gpu_provenance_mutex);
+			    m_gpu_provenance_ranges.Subtract(address, bytes);
+			    ++m_gpu_provenance_generation;
+		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -519,6 +524,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		m_gpu_modified_ranges.Add(vaddr, size);
+		{
+			std::scoped_lock provenance_lock(m_gpu_provenance_mutex);
+			m_gpu_provenance_ranges.Add(vaddr, size);
+			++m_gpu_provenance_generation;
+		}
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
@@ -660,6 +670,12 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Contains(vaddr, size);
+}
+
+bool BufferCache::MayBeGpuModified(uint64_t vaddr, uint64_t size, uint64_t* generation) const {
+	std::scoped_lock lock(m_gpu_provenance_mutex);
+	if (generation != nullptr) *generation = m_gpu_provenance_generation;
+	return m_gpu_provenance_ranges.Intersects(vaddr, size);
 }
 
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {

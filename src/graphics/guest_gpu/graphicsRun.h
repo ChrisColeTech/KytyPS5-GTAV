@@ -31,6 +31,13 @@ bool CurrentPm4IsAsyncCompute();
 
 class GuestGpu final {
 public:
+	struct SubmitProvenance {
+		uint64_t caller = 0;
+		uint64_t packet = 0;
+		uint32_t guest_thread = 0;
+		uint32_t api = 0;
+	};
+
 	explicit GuestGpu(RenderContext& renderer);
 	~GuestGpu();
 	KYTY_CLASS_NO_COPY(GuestGpu);
@@ -42,7 +49,10 @@ public:
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
+	void Submit(std::span<const uint32_t> commands, SubmitProvenance provenance);
 	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands);
+	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands,
+	                   SubmitProvenance provenance);
 	void SubmitFlipPreparation(uint64_t request_id);
 	// Insert an ordered graphics drain; only a previous suspend point can block the caller.
 	void SuspendPoint();
@@ -54,6 +64,8 @@ public:
 
 	// Stall-watchdog diagnostics: queue sizes and blocked fronts; empty when the lock is held.
 	[[nodiscard]] std::string StallQueuesString();
+	// True while any guest submission, host command or flip preparation is pending or executing.
+	[[nodiscard]] bool HasQueuedWork();
 	// Stall-watchdog diagnostics (KYTY_STALL_TOPOLOGY): each queued submission's
 	// suspension point (live packet, waited label, current value) and the label
 	// releases every queued submission carries, so a cross-pipe frame-batch
@@ -82,6 +94,7 @@ private:
 		// suspended pick requeues behind the still-blocked front, not before it.
 		bool                      rear_front      = true;
 		uint64_t                  flip_request_id = 0;
+		SubmitProvenance          provenance;
 		// KYTY_STALL_TOPOLOGY: FNV-1a of the submitted dwords at enqueue, so a stall
 		// dump can name a chain the guest rewrote (jump/rewind patches, a new frame)
 		// while the borrowed (live) span sat queued.
@@ -125,6 +138,7 @@ private:
 		LedgerState state = LedgerState::Queued;
 		Pm4SuspendReason reason = Pm4SuspendReason::None;
 		uint64_t tick = 0;
+		SubmitProvenance provenance;
 		std::vector<LedgerSpan> spans;
 		std::deque<LedgerWait> waits;
 	};

@@ -180,6 +180,37 @@ namespace {
 std::atomic<uint64_t> g_compile_count {0};
 std::atomic<uint64_t> g_dispatch_skips {0};
 std::atomic<uint64_t> g_correctness_failures[static_cast<size_t>(CorrectnessFailure::Count)] {};
+std::atomic<uint64_t> g_speculation_posted {0};
+std::atomic<uint64_t> g_speculation_started {0};
+std::atomic<uint64_t> g_speculation_completed {0};
+std::atomic<uint64_t> g_speculation_discarded {0};
+std::atomic<uint64_t> g_speculation_deferred {0};
+std::atomic<uint64_t> g_speculation_adopted {0};
+}
+
+ShaderSpeculationStats GetShaderSpeculationStats() {
+	return {.posted = g_speculation_posted.load(std::memory_order_relaxed),
+	        .started = g_speculation_started.load(std::memory_order_relaxed),
+	        .completed = g_speculation_completed.load(std::memory_order_relaxed),
+	        .discarded = g_speculation_discarded.load(std::memory_order_relaxed),
+	        .deferred = g_speculation_deferred.load(std::memory_order_relaxed),
+	        .adopted = g_speculation_adopted.load(std::memory_order_relaxed)};
+}
+
+void ResetShaderSpeculationStats() {
+	g_speculation_posted.store(0, std::memory_order_relaxed);
+	g_speculation_started.store(0, std::memory_order_relaxed);
+	g_speculation_completed.store(0, std::memory_order_relaxed);
+	g_speculation_discarded.store(0, std::memory_order_relaxed);
+	g_speculation_deferred.store(0, std::memory_order_relaxed);
+	g_speculation_adopted.store(0, std::memory_order_relaxed);
+}
+
+bool CanAdoptSpeculativeShader(
+    bool failed, bool needs_runtime, bool unstable,
+    const ShaderRecompiler::IR::ResourceSpecialization& compiled,
+    const ShaderRecompiler::IR::ResourceSpecialization& current) {
+	return !failed && !needs_runtime && !unstable && compiled == current;
 }
 
 uint64_t PipelineCompileCount() {
@@ -223,6 +254,10 @@ uint64_t SteadyNowNs() {
 	    .count());
 }
 
+std::shared_ptr<ShaderAttribution> FindAttribution(const std::atomic<bool>& done);
+void LogAttribution(const std::shared_ptr<ShaderAttribution>& value);
+extern thread_local std::shared_ptr<ShaderAttribution> t_shader_attribution;
+
 // Ceiling for the inline dependency wait below, in milliseconds (KYTY_ASYNC_INLINE_MS,
 // 0 disables the wait). The wait keeps a budget-expired draw/dispatch from executing
 // with its module or pipeline missing: the producer's GPU-visible writes then never
@@ -231,7 +266,9 @@ uint64_t SteadyNowNs() {
 uint64_t AsyncInlineWaitNs() {
 	static const uint64_t ns = [] {
 		const char* text = std::getenv("KYTY_ASYNC_INLINE_MS");
-		const auto  ms   = text != nullptr ? std::strtoull(text, nullptr, 10) : 30000ull;
+		// Large first-use pipelines restored from the shader store can still miss the driver
+		// cache. Keep the exact dependency blocked, with a margin below GTA VI's 300 s watchdog.
+		const auto  ms   = text != nullptr ? std::strtoull(text, nullptr, 10) : 240000ull;
 		return ms * 1000000ull;
 	}();
 	return ns;
@@ -243,6 +280,8 @@ uint64_t AsyncInlineWaitNs() {
 // path, so waiting here cannot need this thread to make progress. False when the bounded
 // wait expires (the caller then falls back to the old skip, with a loud log).
 bool AwaitDependencyDone(const std::atomic<bool>& done, uint64_t hash, const char* kind) {
+	const auto wait_begin  = SteadyNowNs();
+	const auto attribution = FindAttribution(done);
 	const auto cap_ns = AsyncInlineWaitNs();
 	if (cap_ns == 0) {
 		return done.load(std::memory_order_acquire);
@@ -266,9 +305,12 @@ bool AwaitDependencyDone(const std::atomic<bool>& done, uint64_t hash, const cha
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
+	if (attribution) {
+		attribution->wait_ns.fetch_add(SteadyNowNs() - wait_begin, std::memory_order_relaxed);
+		LogAttribution(attribution);
+	}
 	return true;
 }
-
 
 // KYTY_WAVE64_SINGLE=0 keeps the original two-halved wave64 emulation. Default on: a wave64
 // compute shader with no wave-wide cross-lane operation is emitted as one 32-lane program,
@@ -588,9 +630,32 @@ static void AsyncTraceSkip(const char* what, uint64_t id) {
 	     static_cast<unsigned long long>(id));
 }
 
-bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
+bool StableSpeculationEnabled() {
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_STABLE_SPECULATION");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+struct ShaderReadProvenance {
+	bool unstable = false;
+	uint64_t generation = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> unstable_ranges;
+};
+
+bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
+	if (userdata != nullptr && StableSpeculationEnabled()) {
+		auto& provenance = *static_cast<ShaderReadProvenance*>(userdata);
+		uint64_t generation = 0;
+		if (Libs::LibKernel::Memory::MayBeGpuWritten(address, values.size_bytes(), &generation)) {
+			provenance.unstable = true;
+			provenance.generation = std::max(provenance.generation, generation);
+			provenance.unstable_ranges.emplace_back(address, values.size_bytes());
+		}
+	}
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
@@ -661,6 +726,101 @@ AsyncCompiler::AsyncCompiler() {
 	}
 }
 
+namespace {
+
+thread_local std::shared_ptr<ShaderAttribution> t_shader_attribution;
+
+bool ShaderAttributionEnabled() {
+	static const bool enabled = std::getenv("KYTY_SHADER_ATTRIBUTION") != nullptr;
+	return enabled;
+}
+
+uint64_t ShaderAttributionMinNs() {
+	static const uint64_t value = [] {
+		const auto* text = std::getenv("KYTY_SHADER_ATTRIBUTION_MS");
+		return (text != nullptr ? std::strtoull(text, nullptr, 10) : 100ull) * 1000000ull;
+	}();
+	return value;
+}
+
+std::mutex g_attribution_mutex;
+std::unordered_map<const std::atomic<bool>*, std::weak_ptr<ShaderAttribution>> g_attributions;
+
+void RegisterAttribution(const std::atomic<bool>& done,
+	                     const std::shared_ptr<ShaderAttribution>& attribution) {
+	if (!attribution) return;
+	std::scoped_lock lock(g_attribution_mutex);
+	g_attributions[&done] = attribution;
+}
+
+std::shared_ptr<ShaderAttribution> FindAttribution(const std::atomic<bool>& done) {
+	std::scoped_lock lock(g_attribution_mutex);
+	const auto found = g_attributions.find(&done);
+	return found != g_attributions.end() ? found->second.lock() : nullptr;
+}
+
+uint64_t SpecializationIdentity(const ShaderRecompiler::IR::ResourceSpecialization& value) {
+	ShaderRecompiler::IR::Writer writer;
+	ShaderRecompiler::IR::IoAll(writer, value);
+	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
+}
+
+void LogAttribution(const std::shared_ptr<ShaderAttribution>& value) {
+	if (!value || value->logged.exchange(true, std::memory_order_relaxed)) return;
+	const auto total = value->queue_ns.load() + value->translate_ns.load() +
+	                   value->ir_pass_ns.load() + value->emit_ns.load() +
+	                   value->module_ns.load() + value->pipeline_ns.load();
+	if (total < ShaderAttributionMinNs() && value->wait_ns.load() < ShaderAttributionMinNs()) return;
+	static std::atomic<uint32_t> lines {0};
+	const auto line = lines.fetch_add(1, std::memory_order_relaxed);
+	if (line >= 4096) return;
+	std::printf("SHADER_ATTR key=0x%016llx module=0x%016llx spec=0x%016llx plan=0x%016llx "
+	     "stage=%s worker=%u state=completed speculative=%u required=%u queue_ms=%llu "
+	     "translate_ms=%llu ir_ms=%llu emit_ms=%llu module_ms=%llu pipeline_ms=%llu "
+	     "wait_ms=%llu total_ms=%llu words=%llu callable=%u jump_tables=%u jump_targets=%u "
+	     "jump_fallback=\"%s\" guarded_loads=%u guard_eligibility=diagnostic_only "
+	     "selection_merges=%u phi=%u wave64=%s store=%s adopted=%u\n",
+	     static_cast<unsigned long long>(value->program_key),
+	     static_cast<unsigned long long>(value->module_key),
+	     static_cast<unsigned long long>(value->specialization),
+	     static_cast<unsigned long long>(value->resource_plan), ShaderRecompiler::StageName(value->stage),
+	     value->worker.load(), value->speculative, !value->speculative,
+	     static_cast<unsigned long long>(value->queue_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->translate_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->ir_pass_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->emit_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->module_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->pipeline_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(value->wait_ns.load() / 1000000ull),
+	     static_cast<unsigned long long>(total / 1000000ull),
+	     static_cast<unsigned long long>(value->spirv_words.load()), value->callable,
+	     value->jump_tables, value->jump_targets, value->fallback.c_str(), value->guarded_loads,
+	     value->selection_merges, value->phi_nodes,
+	     value->wave64_single ? "single-half" : "normal",
+	     value->stored ? "queued" : (value->callable ? "excluded-callable" : "none"), value->adopted);
+	std::fflush(stdout);
+	if ((line & 127u) == 127u) {
+		const auto speculation = GetShaderSpeculationStats();
+		std::printf("SHADER_SPEC posted=%llu started=%llu completed=%llu discarded=%llu "
+		            "deferred=%llu adopted=%llu\n",
+		            static_cast<unsigned long long>(speculation.posted),
+		            static_cast<unsigned long long>(speculation.started),
+		            static_cast<unsigned long long>(speculation.completed),
+		            static_cast<unsigned long long>(speculation.discarded),
+		            static_cast<unsigned long long>(speculation.deferred),
+		            static_cast<unsigned long long>(speculation.adopted));
+		std::fflush(stdout);
+	}
+}
+
+} // namespace
+
+void ShaderAttributionNotePipeline(uint64_t elapsed_ns) {
+	if (t_shader_attribution) {
+		t_shader_attribution->pipeline_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+	}
+}
+
 void AsyncCompiler::WorkerRun(std::stop_token stop, uint32_t worker_id) {
 	EXIT_IF(worker_id >= m_running.size());
 	auto& running = m_running[worker_id];
@@ -673,9 +833,18 @@ void AsyncCompiler::WorkerRun(std::stop_token stop, uint32_t worker_id) {
 		running.key.store(job.tag.key, std::memory_order_relaxed);
 		const auto started_ns = SteadyNowNs();
 		running.since_ns.store(started_ns, std::memory_order_release);
+		if (job.tag.attribution) {
+			job.tag.attribution->worker.store(worker_id, std::memory_order_relaxed);
+			job.tag.attribution->queue_ns.store(
+			    started_ns > job.posted_ns ? started_ns - job.posted_ns : 0,
+			    std::memory_order_relaxed);
+			job.tag.attribution->state.store(1, std::memory_order_release);
+		}
 		m_started.fetch_add(1, std::memory_order_relaxed);
 		lock.unlock();
+		t_shader_attribution = job.tag.attribution;
 		job.job();
+		t_shader_attribution.reset();
 		lock.lock();
 		const auto elapsed_ns = SteadyNowNs() - started_ns;
 		if (AsyncWaitTraceEnabled() && elapsed_ns >= 2000000000ull) {
@@ -689,6 +858,13 @@ void AsyncCompiler::WorkerRun(std::stop_token stop, uint32_t worker_id) {
 			     static_cast<unsigned long long>(elapsed_ns / 1000000ull));
 		}
 		m_finished.fetch_add(1, std::memory_order_relaxed);
+		if (job.tag.attribution) {
+			job.tag.attribution->state.store(2, std::memory_order_release);
+			job.tag.attribution->wait_ns.store(
+			    job.posted_ns != 0 ? SteadyNowNs() - job.posted_ns : elapsed_ns,
+			    std::memory_order_relaxed);
+			LogAttribution(job.tag.attribution);
+		}
 		running.since_ns.store(0, std::memory_order_release);
 		running.key.store(0, std::memory_order_relaxed);
 	}
@@ -808,7 +984,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 
 std::filesystem::path ShaderStorePath() {
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
-	    Config::GraphicsDebugDumpEnabled()) {
+	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NO_SHADER_STORE") != nullptr) {
 		return {};
 	}
 	const auto title_id = PipelineCacheTitleId();
@@ -1014,8 +1190,23 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
 	const auto profile = SpirvProfile(m_graphics);
 	options.profile    = &profile;
+	const auto compile_begin = SteadyNowNs();
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 	                                               program.specialization, push_data);
+	if (t_shader_attribution) {
+		t_shader_attribution->emit_ns.store(result.emit_ns, std::memory_order_relaxed);
+		t_shader_attribution->ir_pass_ns.store(
+		    SteadyNowNs() - compile_begin - result.emit_ns, std::memory_order_relaxed);
+		t_shader_attribution->spirv_words.store(result.spirv.size(), std::memory_order_relaxed);
+		t_shader_attribution->specialization = SpecializationIdentity(program.specialization);
+		t_shader_attribution->jump_tables = result.diagnostics.jump_tables;
+		t_shader_attribution->jump_targets = result.diagnostics.jump_targets;
+		t_shader_attribution->guarded_loads = result.diagnostics.guarded_loads;
+		t_shader_attribution->callable = result.diagnostics.callable;
+		t_shader_attribution->fallback = result.diagnostics.jump_fallback;
+		t_shader_attribution->selection_merges = result.selection_merges;
+		t_shader_attribution->phi_nodes = result.phi_nodes;
+	}
 	auto info = std::move(result.program).TakeCompiledInfo();
 	if (const auto* workgroup = ShaderWorkgroupInput(key.stage, options.input_info)) {
 		info.subgroup_size = std::min(info.wave_size, workgroup->host_subgroup_size);
@@ -1106,13 +1297,20 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		const auto duplicate = CompileSPV(result.spirv, m_graphics.device);
 		m_graphics.device.destroyShaderModule(duplicate, nullptr);
 	}
+	const auto module_begin = SteadyNowNs();
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
 	    .module         = CompileSPV(result.spirv, m_graphics.device),
 	    .info           = std::move(info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
+	    .shader_hash    = key.hash,
 	});
+	if (t_shader_attribution) {
+		t_shader_attribution->module_ns.store(SteadyNowNs() - module_begin, std::memory_order_relaxed);
+		t_shader_attribution->module_key = id;
+		t_shader_attribution->stored = program.call_source == nullptr;
+	}
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// KYTY_SHADER_ID_LOG maps a GPU-work-trace program id back to the guest shader and stage.
 	static const bool shader_id_log = std::getenv("KYTY_SHADER_ID_LOG") != nullptr;
@@ -1150,9 +1348,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
 	m_last_module_pending = false;
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
+	ShaderReadProvenance speculative_reads;
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
+	    .userdata                   = m_prefetching ? &speculative_reads : nullptr,
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
 	};
@@ -1202,6 +1402,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (module != nullptr) {
 			PipelineTraceModule("fast-bind", m_lookup_key.hash);
 			return bind(*module);
+		}
+		if (m_prefetching && speculative_reads.unstable) {
+			g_speculation_deferred.fetch_add(1, std::memory_order_relaxed);
+			return nullptr;
 		}
 		if (cached.skip_dispatch) return nullptr;
 		PipelineTraceModule("fast-miss", m_lookup_key.hash,
@@ -1259,13 +1463,26 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			auto slot_ptr = pending_module->second;
 			auto& slot    = *slot_ptr;
 			if (!slot.done.load(std::memory_order_acquire)) {
-				// Still speculative work for another draw's snapshot: do not wait on it.
-				m_pending_modules.erase(pending_module);
-				PipelineTraceModule("prefetch-discard-pending", m_lookup_key.hash);
-				return GetProgram(params, input_info, push_data);
+				if (!StableSpeculationEnabled()) {
+					m_pending_modules.erase(pending_module);
+					PipelineTraceModule("prefetch-discard-pending", m_lookup_key.hash);
+					return GetProgram(params, input_info, push_data);
+				}
+				// Keep one owner for this ProgramKey. Posting an execution duplicate while the
+				// speculative snapshot was still running created both duplicate modules and a
+				// stale speculative pipeline storm. Wait for validation, then adopt or replace it.
+				m_async_compiler.Boost(slot.job_id.load(std::memory_order_acquire));
+				if (SuspendCurrentPm4()) {
+					m_last_module_pending = true;
+					return nullptr;
+				}
+				while (!slot.done.load(std::memory_order_acquire)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
 			}
 			const bool usable = !slot.failed.load(std::memory_order_acquire) &&
-			                    !slot.needs_runtime.load(std::memory_order_acquire);
+			                    !slot.needs_runtime.load(std::memory_order_acquire) &&
+			                    !slot.unstable.load(std::memory_order_acquire);
 			bool specialization_matches = false;
 			if (usable) {
 				ShaderRecompiler::IR::ResourceSnapshot       validation_resources;
@@ -1273,15 +1490,18 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				specialization_matches = ShaderRecompiler::IR::MaterializeResources(
 				    slot.program.resource_plan, runtime, validation_resources,
 				    validation_specialization) &&
-				    validation_specialization == slot.program.specialization;
+				    CanAdoptSpeculativeShader(false, false, false, slot.program.specialization,
+				                              validation_specialization);
 			}
 			m_pending_modules.erase(pending_module);
 			if (specialization_matches) {
 				auto inserted = m_program_cache.emplace(m_lookup_key, std::move(slot.program));
 				EXIT_IF(!inserted.second);
 				PipelineTraceModule("prefetch-adopt", m_lookup_key.hash);
+				g_speculation_adopted.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				PipelineTraceModule("prefetch-discard", m_lookup_key.hash);
+				g_speculation_discarded.fetch_add(1, std::memory_order_relaxed);
 			}
 			return GetProgram(params, input_info, push_data);
 		}
@@ -1428,9 +1648,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			auto slot = std::make_shared<PendingModule>();
 			slot->speculative.store(prefetch, std::memory_order_relaxed);
-			slot->wants_compute_pipeline.store(key.stage == ShaderType::Compute,
-			                              std::memory_order_relaxed);
+			if (ShaderAttributionEnabled()) {
+				slot->attribution = std::make_shared<ShaderAttribution>();
+				slot->attribution->program_key = key.hash;
+				slot->attribution->stage = key.stage;
+				slot->attribution->speculative = prefetch;
+				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+					slot->attribution->wave64_single = job_input.wave64_single_lane;
+				}
+				RegisterAttribution(slot->done, slot->attribution);
+			}
+			slot->wants_compute_pipeline.store(
+			    key.stage == ShaderType::Compute && (!prefetch || !StableSpeculationEnabled()),
+			    std::memory_order_relaxed);
 			m_pending_modules.emplace(key, slot);
+			if (prefetch) g_speculation_posted.fetch_add(1, std::memory_order_relaxed);
 			PipelineTraceModule("post", key.hash);
 			if (AsyncWaitTraceEnabled()) {
 				static std::atomic<uint32_t> posted {0};
@@ -1451,10 +1683,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			                       job_runtime, job_input, options = job_options,
 			                       push_data = push_data]() mutable {
 				PipelineTraceModule("run", key.hash);
+				if (slot->speculative.load(std::memory_order_relaxed)) {
+					g_speculation_started.fetch_add(1, std::memory_order_relaxed);
+				}
 				slot->state.store(1, std::memory_order_release);
 				options.user_data = data;
 				options.back_code = back_code;
 				job_runtime.user_data = data;
+				ShaderReadProvenance job_provenance;
+				job_runtime.userdata = slot->speculative.load(std::memory_order_relaxed)
+				                           ? &job_provenance : nullptr;
 				if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 					options.input_info.vertex = &job_input;
 				} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
@@ -1474,13 +1712,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 						    key.hash, source.unsupported_call_pc);
 						slot->failed.store(true, std::memory_order_release);
 					} else if (!source.calls.empty()) {
+						if (slot->attribution) slot->attribution->callable = true;
 						// The calls' targets need the live runtime: retry inline.
 						slot->needs_runtime.store(true, std::memory_order_release);
 					} else {
-						auto translated =
-						    ShaderRecompiler::TranslateProgram(source.decoded, options);
+						const auto translate_begin = SteadyNowNs();
+						auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+						if (slot->attribution) slot->attribution->translate_ns.store(
+						    SteadyNowNs() - translate_begin, std::memory_order_relaxed);
 						slot->program.resource_plan =
 						    ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+						if (slot->attribution) {
+							const auto bytes = ShaderRecompiler::IR::SaveResourcePlan(slot->program.resource_plan);
+							slot->attribution->resource_plan = XXH3_64bits(bytes.data(), bytes.size());
+						}
 						if (!ShaderRecompiler::IR::MaterializeResources(
 						        slot->program.resource_plan, job_runtime, slot->program.resources,
 						        slot->program.specialization)) {
@@ -1489,6 +1734,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 							    "shader=0x{:016x}; rendering is incomplete",
 							    key.hash);
 							slot->failed.store(true, std::memory_order_release);
+						} else if (job_provenance.unstable) {
+							slot->unstable.store(true, std::memory_order_release);
+							g_speculation_deferred.fetch_add(1, std::memory_order_relaxed);
 						} else {
 							auto& module = CompileModule(slot->program, key, options,
 							                              std::move(translated), push_data);
@@ -1514,11 +1762,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				LOGF("\tFLIPT module done-size: hash=0x%016llx modules=%zu\n",
 				     static_cast<unsigned long long>(key.hash), slot->program.modules.size());
 			}
+			if (slot->speculative.load(std::memory_order_relaxed)) {
+				g_speculation_completed.fetch_add(1, std::memory_order_relaxed);
+			}
 			slot->state.store(2, std::memory_order_release);
 			slot->done.store(true, std::memory_order_release);
 		};
-			const auto tag =
-			    AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::Module, .key = key.hash};
+			const auto tag = AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::Module,
+			                                             .key = key.hash,
+			                                             .attribution = slot->attribution};
 			slot->job_id.store(prefetch ? m_async_compiler.PostPrefetch(std::move(job), tag)
 			                            : m_async_compiler.Post(std::move(job), tag),
 			                   std::memory_order_release);
@@ -1836,6 +2088,10 @@ void PipelineCache::DumpCacheStats() {
 	});
 	PipelineCacheLog("PROGKEY stats: programs={} modules={} (top by module count)",
 	                 m_program_cache.size(), total_modules);
+	const auto speculation = GetShaderSpeculationStats();
+	PipelineCacheLog("SHADER_SPEC posted={} started={} completed={} discarded={} deferred={} adopted={}",
+	                 speculation.posted, speculation.started, speculation.completed,
+	                 speculation.discarded, speculation.deferred, speculation.adopted);
 	for (size_t i = 0; i < entries.size() && i < 20; i++) {
 		const auto& entry = entries[i];
 		const auto& spec  = entry.program->specialization;
@@ -2243,7 +2499,7 @@ void PipelineCache::PrefetchCompute(const HW::ComputeShaderInfo& regs,
 	m_prefetching = true;
 	const auto* module = GetProgram(params, input_info, push_data);
 	m_prefetching = false;
-	if (module != nullptr) {
+	if (module != nullptr && !StableSpeculationEnabled()) {
 		SpeculateComputePipeline(*module);
 	}
 }
@@ -2258,6 +2514,14 @@ void PipelineCache::SpeculateComputePipeline(const ShaderModule& module, bool pr
 		}
 		spec = std::make_shared<SpecCompute>();
 		m_spec_compute.emplace(module_id, spec);
+	}
+	auto attribution = ShaderAttributionEnabled() ? std::make_shared<ShaderAttribution>() : nullptr;
+	if (attribution) {
+		attribution->program_key = module.shader_hash;
+		attribution->module_key = module.id;
+		attribution->stage = module.info.stage;
+		attribution->speculative = priority;
+		RegisterAttribution(spec->done, attribution);
 	}
 	ShaderModule snapshot = module;
 	PipelineTracePost("compute-spec", nullptr);
@@ -2278,8 +2542,8 @@ void PipelineCache::SpeculateComputePipeline(const ShaderModule& module, bool pr
 		    g_compile_count.fetch_add(1, std::memory_order_relaxed);
 		    spec->done.store(true, std::memory_order_release);
 	    };
-	const auto tag =
-	    AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline, .key = module_id};
+	const auto tag = AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline,
+	                                         .key = module_id, .attribution = attribution};
 	if (priority) {
 		// Enqueue-time speculation: the scan is ahead of the ring, so run it first.
 		m_async_compiler.PostPriority(std::move(job), tag);
@@ -2403,6 +2667,14 @@ void PipelineCache::SpeculateGraphicsPipeline(const HW::Context&     registers,
 		stages[3] = *ps_input_info.stage.module;
 	}
 	auto done = std::make_shared<std::atomic<bool>>(false);
+	auto attribution = ShaderAttributionEnabled() ? std::make_shared<ShaderAttribution>() : nullptr;
+	if (attribution) {
+		attribution->module_key = XXH3_64bits(&key, sizeof(key));
+		attribution->program_key = stages[0].shader_hash;
+		attribution->stage = stages[0].info.stage;
+		attribution->speculative = true;
+		RegisterAttribution(*done, attribution);
+	}
 	m_pending_graphics.emplace(key, done);
 	PipelineTracePost("graphics-spec", &pipeline);
 	spec_posted.fetch_add(1, std::memory_order_relaxed);
@@ -2423,7 +2695,8 @@ void PipelineCache::SpeculateGraphicsPipeline(const HW::Context&     registers,
 		    g_compile_count.fetch_add(1, std::memory_order_relaxed);
 		    done->store(true, std::memory_order_release);
 	    },
-	    AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::GraphicsPipeline, .key = 0});
+	    AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::GraphicsPipeline, .key = 0,
+	                           .attribution = attribution});
 }
 
 GraphicsPipelineKey PipelineCache::MakeGraphicsPipelineKey(const HW::Context&     registers,
@@ -2653,9 +2926,12 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 	if (!inserted) {
 		const auto pending = m_pending_graphics.find(key);
 		if (pending == m_pending_graphics.end()) {
-			return pipeline.pipeline != nullptr;
-		}
-		if (!pending->second->load(std::memory_order_acquire)) {
+			if (pipeline.pipeline != nullptr) {
+				return true;
+			}
+			// A loaded shader store retains its graphics keys but creates their driver
+			// pipelines on first use, just like stored compute modules.
+		} else if (!pending->second->load(std::memory_order_acquire)) {
 			if (SuspendCurrentPm4()) {
 				if (Pm4AsyncBudgetExhausted()) {
 					CancelCurrentPm4Suspend();
@@ -2689,7 +2965,7 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 				std::this_thread::sleep_for(std::chrono::milliseconds(2));
 			}
 		}
-		if (pipeline.speculated) {
+		if (pending != m_pending_graphics.end() && pipeline.speculated) {
 			pipeline.speculated = false;
 			PipelineTracePost("graphics-adopt", &pipeline);
 			static std::atomic<uint64_t> adopted {0};
@@ -2699,9 +2975,12 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 				     static_cast<unsigned long long>(adopted.load(std::memory_order_relaxed)));
 			}
 		}
-		m_pending_graphics.erase(pending);
-		return true;
+		if (pending != m_pending_graphics.end()) {
+			m_pending_graphics.erase(pending);
+			return true;
+		}
 	}
+	const bool store_pipeline = inserted;
 
 	// Snapshot the stages: another queue's module creation may reallocate the programs'
 	// module vectors while the job runs.
@@ -2730,12 +3009,19 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 			    Common::DebugCounters::Peak::PipelineCreateNs);
 			CreatePipelineInternal(m_graphics, pipeline, key, stage_ptrs, m_driver_cache);
 		}
-		StorePipeline(key);
+		if (store_pipeline) StorePipeline(key);
 		CheckpointDriverCache();
 		return true;
 	}
 
 	auto done = std::make_shared<std::atomic<bool>>(false);
+	auto attribution = ShaderAttributionEnabled() ? std::make_shared<ShaderAttribution>() : nullptr;
+	if (attribution) {
+		attribution->module_key = XXH3_64bits(&key, sizeof(key));
+		attribution->program_key = stages[0].shader_hash;
+		attribution->stage = stages[0].info.stage;
+		RegisterAttribution(*done, attribution);
+	}
 	m_pending_graphics.emplace(key, done);
 	PipelineTracePost("graphics", &pipeline);
 	if (AsyncWaitTraceEnabled()) {
@@ -2753,7 +3039,7 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 		}
 	}
 	m_async_compiler.PostPriority([graphics = &m_graphics, key, stages,
-	                       node = &pipeline, this, done]() mutable {
+	                       node = &pipeline, this, done, store_pipeline]() mutable {
 		std::array<const ShaderModule*, 4> stage_ptrs {};
 		for (uint32_t i = 0; i < stage_ptrs.size(); i++) {
 			stage_ptrs[i] = stages[i].module != nullptr ? &stages[i] : nullptr;
@@ -2761,12 +3047,13 @@ bool PipelineCache::PrepareGraphicsPipeline(const CommandBuffer&   command,
 		PipelineTraceRun("graphics", node);
 		CreatePipelineInternal(*graphics, *node, key, stage_ptrs, WorkerPipelineCache(), false);
 		NoteWorkerPipelineCreated();
-		StorePipeline(key);
+		if (store_pipeline) StorePipeline(key);
 		CheckpointDriverCache();
 		PipelineTraceDone("graphics", node, node->pipeline != vk::Pipeline {nullptr});
 		g_compile_count.fetch_add(1, std::memory_order_relaxed);
 		done->store(true, std::memory_order_release);
-	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::GraphicsPipeline, .key = 0});
+	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::GraphicsPipeline, .key = 0,
+	                          .attribution = attribution});
 	if (Pm4AsyncBudgetExhausted()) {
 		CancelCurrentPm4Suspend();
 		AsyncTraceSkip("graphics-post-inline-wait", 0);
@@ -2900,6 +3187,13 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 	}
 
 	auto done = std::make_shared<std::atomic<bool>>(false);
+	auto attribution = ShaderAttributionEnabled() ? std::make_shared<ShaderAttribution>() : nullptr;
+	if (attribution) {
+		attribution->program_key = module.shader_hash;
+		attribution->module_key = module.id;
+		attribution->stage = module.info.stage;
+		RegisterAttribution(*done, attribution);
+	}
 	m_pending_compute.emplace(module.id, done);
 	PipelineTracePost("compute", &pipeline);
 	if (AsyncWaitTraceEnabled()) {
@@ -2926,7 +3220,8 @@ bool PipelineCache::PrepareComputePipeline(const ShaderComputeInputInfo& input_i
 		PipelineTraceDone("compute", node, node->pipeline != vk::Pipeline {nullptr});
 		g_compile_count.fetch_add(1, std::memory_order_relaxed);
 		done->store(true, std::memory_order_release);
-	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline, .key = module.id});
+	}, AsyncCompiler::JobTag {.kind = AsyncCompiler::JobKind::ComputePipeline, .key = module.id,
+	                          .attribution = attribution});
 	if (Pm4AsyncBudgetExhausted()) {
 		if (CurrentPm4IsAsyncCompute()) {
 			AsyncTraceSkip("compute-post-async-suspend", module.id);

@@ -17,6 +17,10 @@ namespace Loader {
 // The emulator's host exception handler: emulated instructions, walker loads, GPU-tracked pages.
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info);
 
+// One-shot GTA VI idle-transition snapshot (KYTY_GTA6_TRANSITION_RING); see guestTransitionRing.h.
+void KytyDumpTransitionSnapshot(uint64_t heartbeat_stopped_ns, bool heartbeat_valid,
+                                uint64_t heartbeat, const char* trigger);
+
 struct EntryParams {
 	int         argc;
 	uint32_t    pad;

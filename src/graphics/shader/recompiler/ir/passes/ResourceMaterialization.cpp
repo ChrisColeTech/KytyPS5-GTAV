@@ -304,17 +304,9 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
 			return SpecializationFail("indirect formatted buffers require a supported indexed format");
-		bool swizzle_changed = false;
-		if (resource.read) {
-			for (uint32_t component = 0; component < format.component_count; ++component) {
-				swizzle_changed |= GetDstSel(descriptor.DstSelXYZW(), component) !=
-				                   GetDstSel(resource.descriptor_swizzle, component);
-			}
-		}
-		if ((resource.descriptor_format != Prospero::BufferFormat::kInvalid &&
-		     descriptor.Format() != resource.descriptor_format) || swizzle_changed) {
-			return SpecializationFail("indirect formatted buffer changed its proven format or swizzle");
-		}
+		// Candidate compatibility is checked table-locally after normalization. The root's
+		// descriptor can be only a placeholder; requiring its format/swizzle here rejects a
+		// homogeneous runtime table before its actual specialization is established.
 		// Formatted stores transfer whole format elements from sequential registers and
 		// ignore DstSel (loads honor it): every format whose type decodes is stored
 		// exactly, whatever stride covers its records. The alignment checks below keep
@@ -598,7 +590,10 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	} else if (selector->stride == 0u) {
 		ShaderBufferResource material;
 		if (!DecodeBufferDescriptor(material_value, material) ||
-		    !CanReadIndexedSelector(material, selector->offset)) return false;
+		    !CanReadIndexedSelector(material, selector->offset)) {
+			return SpecializationFail(fmt::format("selector indexed geometry stride={} offset={} size={}",
+			    material.Stride(), selector->offset, material.GetSize()));
+		}
 		const auto records = material.NumRecords();
 		if (material.Format() != Prospero::BufferFormat::kInvalid && records > selector->first_record &&
 		    selector->offset < material.Stride() &&
@@ -611,7 +606,9 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		ShaderBufferResource material;
 		if (!DecodeBufferDescriptor(material_value, material) || selector->stride < 4u ||
 		    !std::has_single_bit(selector->stride) || (selector->offset & 3u) != 0u)
-			return false;
+			return SpecializationFail(fmt::format("selector affine geometry selector_stride={} offset={} "
+			    "material_stride={} size={}", selector->stride, selector->offset,
+			    material.Stride(), material.GetSize()));
 		// Empty selector bounds denote the complete U32 congruence class. SMEM
 		// adds its aligned immediate after the dynamic offset, without U32 wrap.
 		const auto domain_count = (uint64_t {1} << 32u) / selector->stride;
@@ -620,7 +617,10 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		const auto count = std::min(domain_count,
 		    available < 4u ? 0u : (available - 4u) / selector->stride + 1u);
 		if (count > MaxIndirectDescriptorProbes ||
-		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count)) return false;
+		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count))
+			return SpecializationFail(fmt::format("selector affine read count={} domain={} base={:#x} "
+			    "size={} offset={} stride={}", count, domain_count, material.Base48(),
+			    material.GetSize(), selector->offset, selector->stride));
 		if (count < domain_count) keys.push_back(0u); // An out-of-bounds scalar read returns zero.
 	}
 	if (selector->byte_ranges.empty()) {
@@ -997,7 +997,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan& program, uint32_t source_
 			if (!selector_keys->resolved) {
 				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) {
 					if (!IndirectEmptyFallbackEnabled()) {
-						return failed("selector key resolution");
+						return failed("selector key resolution", fmt::format(
+						    "stride={} offset={} rows={} bitset={} ranges={} first={} mask={} material={:08x},{:08x},{:08x},{:08x}",
+						    selector->stride, selector->offset, selector->rows.has_value(), selector->bitset,
+						    selector->byte_ranges.size(), !indirect.selector_first.IsEmpty(),
+						    !indirect.selector_mask.IsEmpty(), material_value.dwords[0], material_value.dwords[1],
+						    material_value.dwords[2], material_value.dwords[3]));
 					}
 					g_semantic_fallbacks.fetch_add(1, std::memory_order_relaxed);
 					static std::atomic<uint32_t> logged {0};
@@ -1889,6 +1894,30 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		    kind, resource, source, candidates));
 	};
 	bool validate_buffer_keys = false;
+	// A raw affine GPU selector can expose every congruent table slot. Preflight those plans before
+	// materializing a sibling root, so an oversized table performs no descriptor reads. Sparse,
+	// counted, masked and material-key plans have their own tighter domains below.
+	for (const auto& buffer: program.info.buffers) {
+		const auto* source = Source(program, buffer.source);
+		if (source == nullptr || !source->indirect_descriptor) continue;
+		const auto& indirect = *source->indirect_descriptor;
+		if (indirect.table_stride == 0u || indirect.table_maximum || indirect.pointer_table ||
+		    indirect.selector || !indirect.key_count.IsEmpty() || !indirect.selector_first.IsEmpty() ||
+		    !indirect.selector_mask.IsEmpty() || !indirect.sources.empty()) continue;
+		DescriptorValue table_value;
+		ShaderBufferResource table;
+		if (!WalkedDescriptor(program, indirect.table_source, table_value) ||
+		    !DecodeBufferDescriptor(table_value, table)) continue;
+		const uint64_t step = std::max(uint64_t {1} << std::countr_zero(indirect.table_stride),
+		                               uint64_t {4});
+		const uint64_t first = ((indirect.table_offset % step) & ~uint64_t {3}) +
+		                       (indirect.table_immediate & ~3u);
+		const uint64_t size = table.GetSize();
+		const uint64_t count = size >= first + 4u ? (size - first - 4u) / step + 1u : 0u;
+		if (count > MaxIndirectDescriptorProbes) return SpecializationFail(fmt::format(
+		    "indirect affine candidate count rows={} limit={}", count,
+		    MaxIndirectDescriptorProbes));
+	}
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
@@ -1902,12 +1931,26 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
+					std::optional<Prospero::BufferFormat> table_format;
+					std::optional<uint32_t> table_stride;
 					if (!MaterializeIndirectDescriptor(
 					        program, base.source, i, 4u, 4u, observed, snapshot, snapshot.buffers,
 					        specialization.buffers,
 					        [&](DescriptorValue& value) {
-						        return NormalizeIndirectBuffer(
-						            value, source->indirect_descriptor->indexed, base);
+						        if (!NormalizeIndirectBuffer(
+						                value, source->indirect_descriptor->indexed, base)) return false;
+						        if (!base.formatted || !base.written) return true;
+						        ShaderBufferResource descriptor;
+						        if (!DecodeBufferDescriptor(value, descriptor)) return false;
+						        // Empty candidates contribute only the format-specific OOB value and do not
+						        // establish a table layout against which live rows must be compared.
+						        if (descriptor.Base48() == 0u || descriptor.GetSize() == 0u) return true;
+						        if (!table_format) {
+							        table_format = descriptor.Format();
+							        table_stride = descriptor.Stride();
+						        }
+						        return descriptor.Format() == *table_format &&
+						               descriptor.Stride() == *table_stride;
 					        }, &validate_buffer_keys, true))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}

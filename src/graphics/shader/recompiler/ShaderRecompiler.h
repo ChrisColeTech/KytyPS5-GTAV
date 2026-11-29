@@ -30,9 +30,17 @@ struct CompileOptions {
 };
 
 struct TranslateResult {
+	struct Diagnostics {
+		uint32_t jump_tables = 0;
+		uint32_t jump_targets = 0;
+		uint32_t guarded_loads = 0;
+		bool     callable = false;
+		std::string jump_fallback;
+	};
 	IR::Program program;
 	std::string decoded_dump;
 	std::string cfg_dump;
+	Diagnostics diagnostics;
 };
 
 struct CompileResult {
@@ -40,6 +48,10 @@ struct CompileResult {
 	std::string            decoded_dump;
 	std::string            ir_dump;
 	IR::Program            program;
+	TranslateResult::Diagnostics diagnostics;
+	uint32_t               selection_merges = 0;
+	uint32_t               phi_nodes = 0;
+	uint64_t               emit_ns = 0;
 };
 
 // Decoded source and typed scalar call queries are retained once per cache source.
